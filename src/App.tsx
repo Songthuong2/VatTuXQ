@@ -56,7 +56,9 @@ import {
   Percent,
   Printer,
   ScanLine,
-  QrCode
+  QrCode,
+  Save,
+  RotateCcw
 } from 'lucide-react';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { PWAInstallButton, OfflineIndicator } from './PWAInstallPrompt';
@@ -90,7 +92,8 @@ import {
   query, 
   orderBy,
   getDocs,
-  where
+  where,
+  writeBatch
 } from 'firebase/firestore';
 import { analyzeInventory, askAiAssistant } from './geminiService';
 import { parseDateFlexible } from './expertAnalysis';
@@ -2004,7 +2007,16 @@ export default function App() {
           )}
           {activeTab === 'inventory' && <Inventory items={items} transactions={transactions} categories={categories} departments={departments} globalSearch={globalSearch} darkMode={darkMode} onOpenScanner={() => setShowBarcodeScanner(true)} />}
           {activeTab === 'transactions' && <Transactions transactions={transactions} items={items} departments={departments} categories={categories} globalSearch={globalSearch} darkMode={darkMode} onOpenScanner={() => setShowBarcodeScanner(true)} />}
-          {activeTab === 'audit' && <InventoryAudit items={items} categories={categories} globalSearch={globalSearch} darkMode={darkMode} />}
+          {activeTab === 'audit' && (
+            <InventoryAudit 
+              items={items} 
+              categories={categories} 
+              globalSearch={globalSearch} 
+              darkMode={darkMode}
+              currentUserName={currentUserRecord?.name || user?.displayName || user?.email || ''}
+              currentUserEmail={user?.email || ''}
+            />
+          )}
           {activeTab === 'planning' && <InventoryPlanning items={items} transactions={transactions} categories={categories} holidays={holidays} globalSearch={globalSearch} darkMode={darkMode} />}
           {activeTab === 'reports' && (
             <Reports 
@@ -5662,12 +5674,62 @@ function Transactions({ transactions, items, departments, categories, globalSear
   );
 }
 
-function InventoryAudit({ items, categories, globalSearch, darkMode }: { items: Item[], categories: Category[], globalSearch: string, darkMode?: boolean }) {
+interface AuditDraftPayload {
+  auditDate: string;
+  auditData: Record<string, string>;
+  reviewedIds: string[];
+  savedAt: string;
+}
+
+function InventoryAudit({
+  items,
+  categories,
+  globalSearch,
+  darkMode,
+  currentUserName,
+  currentUserEmail
+}: {
+  items: Item[];
+  categories: Category[];
+  globalSearch: string;
+  darkMode?: boolean;
+  currentUserName?: string;
+  currentUserEmail?: string;
+}) {
+  const draftStorageKey = useMemo(() => {
+    const scope = (currentUserEmail || 'default').trim().toLowerCase().replace(/[^a-z0-9_.-]/g, '_');
+    return `inventory_audit_draft_${scope}`;
+  }, [currentUserEmail]);
+
+  const readStoredDraft = (key: string): AuditDraftPayload | null => {
+    try {
+      const raw = localStorage.getItem(key) || localStorage.getItem('inventory_audit_draft_default');
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return null;
+      return {
+        auditDate: typeof parsed.auditDate === 'string' && parsed.auditDate ? parsed.auditDate : new Date().toISOString().split('T')[0],
+        auditData: parsed.auditData && typeof parsed.auditData === 'object' ? parsed.auditData : {},
+        reviewedIds: Array.isArray(parsed.reviewedIds) ? parsed.reviewedIds.filter((id: unknown) => typeof id === 'string') : [],
+        savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : new Date().toISOString()
+      };
+    } catch {
+      return null;
+    }
+  };
+
   const [auditDate, setAuditDate] = useState(new Date().toISOString().split('T')[0]);
   const [auditData, setAuditData] = useState<Record<string, string>>({});
+  const [reviewedMap, setReviewedMap] = useState<Record<string, boolean>>({});
+  const [savedDraft, setSavedDraft] = useState<AuditDraftPayload | null>(() => readStoredDraft(draftStorageKey));
   const [isSaving, setIsSaving] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [filterCategory, setFilterCategory] = useState('');
+  const [reviewFilter, setReviewFilter] = useState<'all' | 'unreviewed' | 'reviewed' | 'changed'>('all');
+
+  useEffect(() => {
+    setSavedDraft(readStoredDraft(draftStorageKey));
+  }, [draftStorageKey]);
 
   const uniqueCategories = useMemo(() => {
     const map = new Map<string, Category>();
@@ -5692,6 +5754,10 @@ function InventoryAudit({ items, categories, globalSearch, darkMode }: { items: 
     return idMap;
   }, [categories, uniqueCategories]);
 
+  const isItemReviewed = (itemId: string) => {
+    return Boolean(reviewedMap[itemId]) || (auditData[itemId] !== undefined && auditData[itemId] !== '');
+  };
+
   const filteredItems = useMemo(() => {
     return items.filter(item => {
       const matchesSearch = (
@@ -5703,9 +5769,17 @@ function InventoryAudit({ items, categories, globalSearch, darkMode }: { items: 
         matchesSearchQuery(item.code, globalSearch)
       );
       const matchesCategory = filterCategory ? categoryIdMap.get(item.categoryId) === filterCategory : true;
-      return matchesSearch && matchesCategory;
+      if (!matchesSearch || !matchesCategory) return false;
+
+      if (reviewFilter === 'all') return true;
+      const reviewed = Boolean(reviewedMap[item.id]) || (auditData[item.id] !== undefined && auditData[item.id] !== '');
+      if (reviewFilter === 'unreviewed') return !reviewed;
+      if (reviewFilter === 'reviewed') return reviewed;
+      const rawVal = auditData[item.id];
+      const parsed = rawVal !== undefined && rawVal !== '' ? parseFloat(rawVal) : item.currentStock;
+      return !isNaN(parsed) && Math.abs(item.currentStock - parsed) > 0.000001;
     });
-  }, [items, searchTerm, globalSearch, filterCategory, categoryIdMap]);
+  }, [items, searchTerm, globalSearch, filterCategory, categoryIdMap, reviewFilter, reviewedMap, auditData]);
 
   const changedCount = useMemo(() => {
     return Object.entries(auditData).filter(([itemId, value]) => {
@@ -5713,83 +5787,401 @@ function InventoryAudit({ items, categories, globalSearch, darkMode }: { items: 
       const item = items.find(i => i.id === itemId);
       if (!item) return false;
       const actual = parseFloat(value);
-      return !isNaN(actual) && Math.abs(item.currentStock - actual) > 0.000001;
+      return !isNaN(actual) && actual >= 0 && Math.abs(item.currentStock - actual) > 0.000001;
     }).length;
   }, [auditData, items]);
 
-  const handleActualChange = (itemId: string, value: string) => {
-    setAuditData(prev => ({ ...prev, [itemId]: value }));
+  const reviewedCount = useMemo(() => {
+    return items.filter(item => isItemReviewed(item.id)).length;
+  }, [items, reviewedMap, auditData]);
+
+  const hasCurrentSessionEdits = useMemo(() => {
+    return Object.keys(auditData).some(k => auditData[k] !== '') || Object.values(reviewedMap).some(Boolean);
+  }, [auditData, reviewedMap]);
+
+  const savedDraftItemCount = useMemo(() => {
+    if (!savedDraft) return 0;
+    const keys = new Set<string>([
+      ...Object.keys(savedDraft.auditData || {}).filter(k => savedDraft.auditData[k] !== ''),
+      ...(savedDraft.reviewedIds || [])
+    ]);
+    return keys.size;
+  }, [savedDraft]);
+
+  const formatDraftTimestamp = (iso: string) => {
+    try {
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return '';
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      const mo = String(d.getMonth() + 1).padStart(2, '0');
+      return `${hh}:${mm} ${dd}/${mo}`;
+    } catch {
+      return '';
+    }
+  };
+
+  const handleActualChange = (itemId: string, rawValue: string) => {
+    if (rawValue === '') {
+      setAuditData(prev => {
+        const next = { ...prev };
+        delete next[itemId];
+        return next;
+      });
+      setReviewedMap(prev => {
+        const next = { ...prev };
+        delete next[itemId];
+        return next;
+      });
+      return;
+    }
+
+    // Prevent negative stock values (e.g. accidental minus input)
+    let sanitized = rawValue.replace(/-/g, '');
+    const parsed = parseFloat(sanitized);
+    if (!isNaN(parsed) && parsed < 0) {
+      sanitized = '0';
+    }
+
+    setAuditData(prev => ({ ...prev, [itemId]: sanitized }));
+    setReviewedMap(prev => ({ ...prev, [itemId]: true }));
+  };
+
+  const handleMarkMatch = (item: Item) => {
+    setAuditData(prev => ({ ...prev, [item.id]: formatQty(item.currentStock) }));
+    setReviewedMap(prev => ({ ...prev, [item.id]: true }));
+  };
+
+  const handleSetZero = (item: Item) => {
+    setAuditData(prev => ({ ...prev, [item.id]: '0' }));
+    setReviewedMap(prev => ({ ...prev, [item.id]: true }));
+  };
+
+  const handleClearItemReview = (itemId: string) => {
+    setAuditData(prev => {
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+    setReviewedMap(prev => {
+      const next = { ...prev };
+      delete next[itemId];
+      return next;
+    });
+  };
+
+  const handleToggleMatch = (item: Item, diff: number) => {
+    const reviewed = isItemReviewed(item.id);
+    if (reviewed && Math.abs(diff) <= 0.000001) {
+      handleClearItemReview(item.id);
+    } else {
+      handleMarkMatch(item);
+    }
+  };
+
+  const handleSaveDraft = () => {
+    if (!hasCurrentSessionEdits) {
+      toast.info('Chưa có vật tư nào được nhập hoặc đánh dấu để lưu tạm.');
+      return;
+    }
+    const payload: AuditDraftPayload = {
+      auditDate,
+      auditData: Object.fromEntries(Object.entries(auditData).filter(([, v]) => v !== '')),
+      reviewedIds: Object.keys(reviewedMap).filter(id => reviewedMap[id]),
+      savedAt: new Date().toISOString()
+    };
+    try {
+      localStorage.setItem(draftStorageKey, JSON.stringify(payload));
+      setSavedDraft(payload);
+      const count = new Set([...Object.keys(payload.auditData), ...payload.reviewedIds]).size;
+      toast.success(`Đã lưu tạm ${count} vật tư (${formatDraftTimestamp(payload.savedAt)}). Thoát ra vào lại vẫn có thể tải lại số liệu này!`);
+    } catch {
+      toast.error('Không thể lưu tạm vào bộ nhớ trình duyệt (localStorage bị đầy hoặc bị chặn).');
+    }
+  };
+
+  const handleLoadDraft = () => {
+    const stored = readStoredDraft(draftStorageKey);
+    if (!stored) {
+      toast.info('Chưa có bản lưu tạm nào.');
+      return;
+    }
+    const nextReviewed: Record<string, boolean> = {};
+    (stored.reviewedIds || []).forEach(id => {
+      nextReviewed[id] = true;
+    });
+    Object.keys(stored.auditData || {}).forEach(id => {
+      if (stored.auditData[id] !== '') {
+        nextReviewed[id] = true;
+      }
+    });
+    setAuditDate(stored.auditDate || new Date().toISOString().split('T')[0]);
+    setAuditData(stored.auditData || {});
+    setReviewedMap(nextReviewed);
+    setSavedDraft(stored);
+    const loadedCount = new Set([...Object.keys(stored.auditData || {}), ...Object.keys(nextReviewed)]).size;
+    toast.success(`Đã tải lại ${loadedCount} vật tư từ bản lưu tạm lúc ${formatDraftTimestamp(stored.savedAt)}!`);
+  };
+
+  const handleClearDraft = () => {
+    try {
+      localStorage.removeItem(draftStorageKey);
+      localStorage.removeItem('inventory_audit_draft_default');
+    } catch {
+      // Ignore storage error
+    }
+    setSavedDraft(null);
+    toast.info('Đã xóa bản lưu tạm.');
+  };
+
+  const handleDraftButtonClick = () => {
+    if (!hasCurrentSessionEdits && savedDraft && savedDraftItemCount > 0) {
+      handleLoadDraft();
+    } else {
+      handleSaveDraft();
+    }
   };
 
   const handleSaveAudit = async () => {
-    // Removed window.confirm as it's blocked in iframes
-    setIsSaving(true);
-    try {
-      const auditTimestamp = new Date(auditDate + 'T12:00:00');
-      
-      for (const itemId of Object.keys(auditData)) {
-        const item = items.find(i => i.id === itemId);
-        if (!item) continue;
-        
-        const actualStr = auditData[itemId];
-        const actual = actualStr === '' ? item.currentStock : Number(parseFloat(actualStr).toFixed(10));
-        if (isNaN(actual)) continue;
+    if (changedCount === 0) {
+      toast.info('Không có vật tư nào chênh lệch số lượng để cập nhật kho.');
+      return;
+    }
 
-        const current = item.currentStock;
-        const diff = Number((current - actual).toFixed(10));
-        
-        if (Math.abs(diff) > 0.000001) {
-          // Record transaction
-          await addDoc(collection(db, "transactions"), {
-            itemId,
-            type: diff > 0 ? 'OUT' : 'IN',
-            quantity: Math.abs(diff),
-            timestamp: auditTimestamp,
-            note: `Kiểm kê kho ngày ${auditDate} - ${diff > 0 ? 'Tiêu hao chênh lệch' : 'Điều chỉnh tăng'}`
-          });
-          
-          // Update item stock
-          await updateDoc(doc(db, "items", itemId), {
-            currentStock: actual
-          });
+    // Validate all entered quantities first before touching Firestore
+    const pendingUpdates: Array<{
+      item: Item;
+      actual: number;
+      diff: number;
+      sanitizedBatches: ItemBatch[];
+      syncedExpiry: string;
+      recordedBatchNumber: string;
+    }> = [];
+
+    for (const itemId of Object.keys(auditData)) {
+      const actualStr = auditData[itemId];
+      if (actualStr === undefined || actualStr === '') continue;
+
+      const item = items.find(i => i.id === itemId);
+      if (!item) continue;
+
+      const parsed = parseFloat(actualStr);
+      if (isNaN(parsed) || !isFinite(parsed)) {
+        toast.error(`Số lượng thực tế của "${item.name}" không hợp lệ.`);
+        return;
+      }
+      if (parsed < 0) {
+        toast.error(`Số lượng thực tế của "${item.name}" không được nhỏ hơn 0.`);
+        return;
+      }
+
+      const actual = Number(parsed.toFixed(10));
+      const current = Number((Number(item.currentStock) || 0).toFixed(10));
+      const diff = Number((current - actual).toFixed(10));
+
+      if (Math.abs(diff) <= 0.000001) continue;
+
+      // Sync batches safely alongside currentStock so FEFO & batch inventory stay consistent
+      const updatedBatches = getItemBatches(item).map(b => ({ ...b }));
+      let recordedBatchNumber = '';
+
+      if (diff > 0) {
+        // Stock decreased -> deduct using FEFO
+        let rem = diff;
+        const sorted = [...updatedBatches].sort((a, b) =>
+          (a.expiryDate || '9999-99-99').localeCompare(b.expiryDate || '9999-99-99')
+        );
+        const deductedLots: string[] = [];
+        for (const sb of sorted) {
+          if (rem <= 0) break;
+          const orig = updatedBatches.find(o => o.id === sb.id);
+          if (!orig || (Number(orig.quantity) || 0) <= 0) continue;
+          const dec = Math.min(Number(orig.quantity) || 0, rem);
+          orig.quantity = Number(((Number(orig.quantity) || 0) - dec).toFixed(10));
+          rem = Number((rem - dec).toFixed(10));
+          if (orig.batchNumber) deductedLots.push(orig.batchNumber);
+        }
+        recordedBatchNumber = deductedLots.join(', ');
+      } else {
+        // Stock increased -> add surplus to latest/non-expiring batch or create audit lot
+        const surplus = Math.abs(diff);
+        if (updatedBatches.length > 0) {
+          const sortedDesc = [...updatedBatches].sort((a, b) =>
+            (b.expiryDate || '9999-99-99').localeCompare(a.expiryDate || '9999-99-99')
+          );
+          const target = updatedBatches.find(o => o.id === sortedDesc[0].id) || updatedBatches[0];
+          target.quantity = Number(((Number(target.quantity) || 0) + surplus).toFixed(10));
+          recordedBatchNumber = target.batchNumber || '';
+        } else {
+          const newLot: ItemBatch = {
+            id: `batch-audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            batchNumber: 'Lô kiểm kê',
+            quantity: surplus,
+            expiryDate: item.expiryDate || '',
+            importDate: auditDate,
+            note: `Điều chỉnh tăng kiểm kê ngày ${formatDate(auditDate)}`
+          };
+          updatedBatches.push(newLot);
+          recordedBatchNumber = newLot.batchNumber;
         }
       }
-      
+
+      // Reconcile batch sum with actual in case pre-existing batches were out of sync
+      if (actual === 0) {
+        updatedBatches.forEach(b => {
+          b.quantity = 0;
+        });
+      } else if (updatedBatches.length > 0) {
+        const batchSum = Number(
+          updatedBatches.reduce((sum, b) => sum + (Number(b.quantity) || 0), 0).toFixed(10)
+        );
+        const residual = Number((actual - batchSum).toFixed(10));
+        if (Math.abs(residual) > 0.000001) {
+          const target = updatedBatches[0];
+          target.quantity = Math.max(0, Number(((Number(target.quantity) || 0) + residual).toFixed(10)));
+        }
+      }
+
+      const sanitizedBatches: ItemBatch[] = updatedBatches.slice(0, 100).map((b, idx) => {
+        const clean: ItemBatch = {
+          id: String(b.id || `batch-${idx}-${Date.now()}`),
+          batchNumber: String(b.batchNumber || 'Lô mặc định').slice(0, 100),
+          quantity: Math.max(0, Number((Number(b.quantity) || 0).toFixed(10))),
+          expiryDate: String(b.expiryDate || '').slice(0, 30)
+        };
+        if (b.importDate) clean.importDate = String(b.importDate).slice(0, 30);
+        if (b.note) clean.note = String(b.note).slice(0, 300);
+        return clean;
+      });
+
+      const synced = syncBatchesToItem(sanitizedBatches);
+      pendingUpdates.push({
+        item,
+        actual,
+        diff,
+        sanitizedBatches,
+        syncedExpiry: String(synced.expiryDate || '').slice(0, 30),
+        recordedBatchNumber: recordedBatchNumber.slice(0, 100)
+      });
+    }
+
+    if (pendingUpdates.length === 0) {
+      toast.info('Không có vật tư nào thay đổi số lượng tồn để lưu.');
+      return;
+    }
+
+    setIsSaving(true);
+    try {
+      // Commit in atomic chunks (each item writes 1 transaction + 1 item update = 2 ops; max 500 ops/batch)
+      const CHUNK_SIZE = 200;
+      for (let i = 0; i < pendingUpdates.length; i += CHUNK_SIZE) {
+        const chunk = pendingUpdates.slice(i, i + CHUNK_SIZE);
+        const batch = writeBatch(db);
+
+        for (const entry of chunk) {
+          const absDiff = Math.abs(entry.diff);
+          const transRef = doc(collection(db, "transactions"));
+          const transPayload: Record<string, unknown> = {
+            itemId: entry.item.id,
+            type: entry.diff > 0 ? 'OUT' : 'IN',
+            quantity: absDiff,
+            timestamp: serverTimestamp(),
+            note: `Kiểm kê kho ngày ${formatDate(auditDate)} - ${entry.diff > 0 ? 'Tiêu hao chênh lệch' : 'Điều chỉnh tăng'}`.slice(0, 500)
+          };
+
+          if (entry.recordedBatchNumber) {
+            transPayload.batchNumber = entry.recordedBatchNumber;
+          }
+          if (currentUserName && currentUserName.trim()) {
+            transPayload.performer = currentUserName.trim().slice(0, 100);
+          }
+          if (typeof entry.item.price === 'number' && !isNaN(entry.item.price) && entry.item.price >= 0) {
+            transPayload.unitPrice = entry.item.price;
+            transPayload.totalAmount = Number((absDiff * entry.item.price).toFixed(2));
+          }
+
+          batch.set(transRef, transPayload);
+          batch.update(doc(db, "items", entry.item.id), {
+            currentStock: entry.actual,
+            batches: entry.sanitizedBatches,
+            expiryDate: entry.syncedExpiry
+          });
+        }
+
+        await batch.commit();
+      }
+
       setAuditData({});
-      // Removed alert as it's blocked in iframes
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, "audit");
+      setReviewedMap({});
+      try {
+        localStorage.removeItem(draftStorageKey);
+        localStorage.removeItem('inventory_audit_draft_default');
+      } catch {
+        // Ignore storage errors
+      }
+      setSavedDraft(null);
+      toast.success(`Đã lưu kết quả kiểm kê thành công cho ${pendingUpdates.length} vật tư!`);
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.toLowerCase().includes('permission')) {
+        toast.error('Không có quyền ghi dữ liệu kiểm kê. Vui lòng kiểm tra tài khoản hoặc đăng nhập lại.');
+      } else {
+        toast.error(`Lưu kết quả kiểm kê thất bại: ${msg}`);
+      }
+      console.error('Save audit error:', error);
     } finally {
       setIsSaving(false);
     }
   };
 
   return (
-    <div className="space-y-6">
-      <div className={`p-6 rounded-2xl border shadow-sm ${darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
-        <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-          <h2 className={`text-xl font-bold flex items-center gap-2 ${darkMode ? 'text-white' : 'text-slate-900'}`}>
-            <ClipboardCheck className="w-6 h-6 text-emerald-500" />
-            Kiểm kê kho thực tế
-          </h2>
-          <div className="flex flex-wrap items-center gap-4">
+    <div className="space-y-4 sm:space-y-6">
+      <div className={`p-4 sm:p-6 rounded-2xl border shadow-sm space-y-4 ${darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
+        <div className="flex flex-col xl:flex-row justify-between items-start xl:items-center gap-4">
+          <div>
+            <h2 className={`text-xl font-bold flex items-center gap-2 ${darkMode ? 'text-white' : 'text-slate-900'}`}>
+              <ClipboardCheck className="w-6 h-6 text-emerald-500" />
+              Kiểm kê kho thực tế
+            </h2>
+            <div className="flex flex-wrap items-center gap-2 mt-2 text-xs">
+              <span className={`px-2.5 py-1 rounded-lg font-bold border ${
+                darkMode ? 'bg-emerald-950/40 border-emerald-700/60 text-emerald-300' : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+              }`}>
+                Đã duyệt: {reviewedCount}/{items.length}
+              </span>
+              {changedCount > 0 && (
+                <span className={`px-2.5 py-1 rounded-lg font-bold border flex items-center gap-1 ${
+                  darkMode ? 'bg-amber-950/40 border-amber-700/60 text-amber-300' : 'bg-amber-50 border-amber-200 text-amber-700'
+                }`}>
+                  <AlertCircle className="w-3.5 h-3.5" />
+                  {changedCount} vật tư chênh lệch
+                </span>
+              )}
+              <span className={`text-[11px] ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+                Màu sắc: Xanh lá = Đã khớp · Vàng = Chênh lệch · Trắng = Chưa kiểm
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-end gap-3 w-full xl:w-auto">
             <div className="flex flex-col">
               <label className={`text-xs font-bold uppercase mb-1 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Ngày kiểm kê</label>
               <input 
                 type="date" 
                 value={auditDate}
                 onChange={(e) => setAuditDate(e.target.value)}
-                className={`px-4 py-2 border rounded-lg text-sm focus:ring-2 focus:ring-blue-500 ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
+                className={`px-3 py-2 border rounded-lg text-sm focus:ring-2 focus:ring-blue-500 ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
               />
             </div>
-            <div className="flex flex-col">
+            <div className="flex flex-col flex-1 min-w-[160px] sm:flex-initial">
               <label className={`text-xs font-bold uppercase mb-1 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Tìm kiếm</label>
               <input 
                 type="text" 
                 placeholder="Tên vật tư..."
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
-                className={`px-4 py-2 border rounded-lg text-sm focus:ring-2 focus:ring-blue-500 ${darkMode ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
+                className={`px-3 py-2 border rounded-lg text-sm focus:ring-2 focus:ring-blue-500 ${darkMode ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
               />
             </div>
             <div className="flex flex-col">
@@ -5797,29 +6189,103 @@ function InventoryAudit({ items, categories, globalSearch, darkMode }: { items: 
               <select 
                 value={filterCategory}
                 onChange={(e) => setFilterCategory(e.target.value)}
-                className={`px-4 py-2 border rounded-lg text-sm focus:ring-2 focus:ring-blue-500 ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
+                className={`px-3 py-2 border rounded-lg text-sm focus:ring-2 focus:ring-blue-500 ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
               >
                 <option value="">Tất cả nhóm</option>
                 {uniqueCategories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
             </div>
+            <div className="flex flex-col">
+              <label className={`text-xs font-bold uppercase mb-1 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Trạng thái</label>
+              <select
+                value={reviewFilter}
+                onChange={(e) => setReviewFilter(e.target.value as 'all' | 'unreviewed' | 'reviewed' | 'changed')}
+                className={`px-3 py-2 border rounded-lg text-sm focus:ring-2 focus:ring-blue-500 ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
+              >
+                <option value="all">Tất cả ({items.length})</option>
+                <option value="unreviewed">Chưa kiểm ({items.length - reviewedCount})</option>
+                <option value="reviewed">Đã duyệt ({reviewedCount})</option>
+                <option value="changed">Có chênh lệch ({changedCount})</option>
+              </select>
+            </div>
           </div>
-          <div className="flex items-center gap-4">
-            {changedCount > 0 && (
-              <div className={`flex items-center gap-2 px-4 py-2 rounded-xl border animate-pulse ${darkMode ? 'bg-orange-500/10 border-orange-500/20 text-orange-400' : 'bg-orange-50 border-orange-100 text-orange-600'}`}>
-                <AlertCircle className="w-4 h-4" />
-                <span className="text-sm font-bold">{changedCount} vật tư thay đổi</span>
-              </div>
-            )}
-            <button 
-              onClick={handleSaveAudit}
-              disabled={isSaving || Object.keys(auditData).length === 0}
-              className="px-6 py-2.5 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-all shadow-lg shadow-blue-100 disabled:opacity-50 flex items-center gap-2"
+        </div>
+
+        {/* Action Bar: Lưu tạm / Tải bản lưu tạm / Lưu kết quả */}
+        <div className={`pt-3 border-t flex flex-wrap items-center justify-between gap-3 ${darkMode ? 'border-slate-700' : 'border-slate-100'}`}>
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Smart Draft Button: Loads stored draft when opened clean, otherwise saves current draft */}
+            <button
+              type="button"
+              onClick={handleDraftButtonClick}
+              disabled={isSaving || (!hasCurrentSessionEdits && (!savedDraft || savedDraftItemCount === 0))}
+              className={`px-4 py-2.5 rounded-xl font-bold text-sm transition-all flex items-center gap-2 border cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                !hasCurrentSessionEdits && savedDraft && savedDraftItemCount > 0
+                  ? (darkMode
+                      ? 'bg-indigo-600 hover:bg-indigo-500 text-white border-indigo-500 shadow-sm'
+                      : 'bg-indigo-600 hover:bg-indigo-700 text-white border-indigo-600 shadow-sm')
+                  : (darkMode
+                      ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/40'
+                      : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300')
+              }`}
             >
-              {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
-              Lưu kết quả
+              {!hasCurrentSessionEdits && savedDraft && savedDraftItemCount > 0 ? (
+                <>
+                  <RotateCcw className="w-4 h-4" />
+                  <span>Tải bản lưu tạm ({savedDraftItemCount} mục · {formatDraftTimestamp(savedDraft.savedAt)})</span>
+                </>
+              ) : (
+                <>
+                  <Save className="w-4 h-4" />
+                  <span>Lưu tạm</span>
+                </>
+              )}
             </button>
+
+            {/* Secondary explicit reload button when user already started editing in new session */}
+            {hasCurrentSessionEdits && savedDraft && savedDraftItemCount > 0 && (
+              <button
+                type="button"
+                onClick={handleLoadDraft}
+                disabled={isSaving}
+                className={`px-3.5 py-2.5 rounded-xl font-semibold text-xs transition-all flex items-center gap-1.5 border cursor-pointer ${
+                  darkMode
+                    ? 'bg-slate-700 hover:bg-slate-600 text-indigo-300 border-slate-600'
+                    : 'bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border-indigo-200'
+                }`}
+                title="Khôi phục lại số liệu từ lần lưu tạm gần nhất"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Tải lại nháp ({savedDraftItemCount} · {formatDraftTimestamp(savedDraft.savedAt)})
+              </button>
+            )}
+
+            {savedDraft && savedDraftItemCount > 0 && (
+              <button
+                type="button"
+                onClick={handleClearDraft}
+                disabled={isSaving}
+                className={`px-2.5 py-2.5 rounded-xl text-xs font-semibold border transition-colors cursor-pointer ${
+                  darkMode
+                    ? 'bg-slate-800 hover:bg-rose-950/50 text-slate-400 hover:text-rose-300 border-slate-700'
+                    : 'bg-white hover:bg-rose-50 text-slate-500 hover:text-rose-600 border-slate-200'
+                }`}
+                title="Xóa bản lưu tạm hiện có"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )}
           </div>
+
+          <button 
+            type="button"
+            onClick={handleSaveAudit}
+            disabled={isSaving || changedCount === 0}
+            className="px-6 py-2.5 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-all shadow-lg shadow-blue-100 dark:shadow-none disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-2 cursor-pointer ml-auto"
+          >
+            {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4" />}
+            <span>Lưu kết quả {changedCount > 0 ? `(${changedCount})` : ''}</span>
+          </button>
         </div>
       </div>
 
@@ -5830,117 +6296,148 @@ function InventoryAudit({ items, categories, globalSearch, darkMode }: { items: 
             <p className="font-medium mb-2">
               {searchTerm 
                 ? `Không tìm thấy vật tư nào khớp với từ khóa "${searchTerm}".`
-                : 'Không tìm thấy vật tư nào để kiểm kê.'}
+                : 'Không tìm thấy vật tư nào phù hợp với bộ lọc hiện tại.'}
             </p>
-            {searchTerm && (
+            {(searchTerm || reviewFilter !== 'all') && (
               <button
                 type="button"
-                onClick={() => setSearchTerm('')}
+                onClick={() => { setSearchTerm(''); setReviewFilter('all'); }}
                 className="mt-1 px-3 py-1.5 text-xs font-bold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors"
               >
-                Xóa bộ lọc tìm kiếm
+                Xóa bộ lọc
               </button>
             )}
           </div>
         ) : (
           filteredItems.map(item => {
             const auditVal = auditData[item.id];
-            const actual = auditVal === undefined || auditVal === '' ? item.currentStock : parseFloat(auditVal);
-            const diff = item.currentStock - actual;
+            const parsed = auditVal === undefined || auditVal === '' ? item.currentStock : parseFloat(auditVal);
+            const actual = isNaN(parsed) ? item.currentStock : parsed;
+            const diff = Number((item.currentStock - actual).toFixed(10));
             const category = categories.find(c => c.id === item.categoryId);
-            const isModified = auditVal !== undefined && auditVal !== '';
+            const isReviewed = isItemReviewed(item.id);
+            const isChanged = Math.abs(diff) > 0.000001;
+
+            const cardClass = isReviewed
+              ? isChanged
+                ? (darkMode
+                    ? 'bg-amber-950/35 border-amber-500/70 shadow-md ring-1 ring-amber-500/30'
+                    : 'bg-amber-50/90 border-amber-400 shadow-md ring-1 ring-amber-200')
+                : (darkMode
+                    ? 'bg-emerald-950/35 border-emerald-500/70 shadow-md ring-1 ring-emerald-500/30'
+                    : 'bg-emerald-50/90 border-emerald-400 shadow-md ring-1 ring-emerald-200')
+              : (darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200');
 
             return (
               <div 
                 key={item.id}
-                className={`p-4 rounded-2xl border transition-all ${
-                  isModified 
-                    ? (darkMode ? 'bg-slate-800 border-blue-500/60 shadow-md ring-1 ring-blue-500/30' : 'bg-white border-blue-300 shadow-md ring-1 ring-blue-200')
-                    : (darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200')
-                }`}
+                className={`p-4 rounded-2xl border transition-all ${cardClass}`}
               >
-                {/* Header: Name, Unit, Category & Diff Badge */}
-                <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-slate-100 dark:border-slate-700/60">
+                {/* Header: Name, Unit, Category & Clickable Match / Diff Badge */}
+                <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-slate-200/70 dark:border-slate-700/60">
                   <div className="min-w-0 flex-1">
                     <h4 className={`text-sm font-bold leading-snug ${darkMode ? 'text-white' : 'text-slate-900'}`}>
                       {item.name}
                     </h4>
                     <div className="flex flex-wrap items-center gap-1.5 mt-1">
                       {category && (
-                        <span className={`text-[11px] px-2 py-0.5 rounded-md ${darkMode ? 'bg-slate-700 text-slate-300' : 'bg-slate-100 text-slate-600'}`}>
+                        <span className={`text-[11px] px-2 py-0.5 rounded-md ${darkMode ? 'bg-slate-700 text-slate-300' : 'bg-white/80 border border-slate-200 text-slate-600'}`}>
                           {category.name}
                         </span>
                       )}
-                      <span className="text-[11px] text-slate-400">Đơn vị: {item.unit}</span>
+                      <span className={`text-[11px] ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Đơn vị: {item.unit}</span>
                     </div>
                   </div>
-                  <span className={`px-2.5 py-1 rounded-full text-xs font-bold whitespace-nowrap shrink-0 ${
-                    diff > 0 
-                      ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300' 
-                      : diff < 0 
-                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' 
-                      : (darkMode ? 'bg-slate-700 text-slate-400' : 'bg-slate-100 text-slate-500')
-                  }`}>
-                    {diff > 0 ? `Tiêu hao: +${formatQty(diff)}` : diff < 0 ? `Dư: ${formatQty(diff)}` : 'Khớp'}
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleMatch(item, diff)}
+                    title={isChanged ? 'Nhấn để đặt bằng tồn PM (Khớp)' : isReviewed ? 'Nhấn để bỏ đánh dấu đã khớp' : 'Nhấn để xác nhận khớp tồn kho'}
+                    className={`px-2.5 py-1 rounded-full text-xs font-bold whitespace-nowrap shrink-0 flex items-center gap-1 transition-all cursor-pointer ${
+                      diff > 0 
+                        ? 'bg-rose-100 text-rose-700 border border-rose-200 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-800' 
+                        : diff < 0 
+                        ? 'bg-sky-100 text-sky-700 border border-sky-200 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-800' 
+                        : isReviewed
+                        ? 'bg-emerald-600 text-white shadow-sm'
+                        : (darkMode ? 'bg-slate-700 hover:bg-emerald-800 text-slate-300 border border-slate-600' : 'bg-slate-100 hover:bg-emerald-100 text-slate-600 hover:text-emerald-700 border border-slate-200')
+                    }`}
+                  >
+                    {diff > 0 ? (
+                      `Tiêu hao: +${formatQty(diff)}`
+                    ) : diff < 0 ? (
+                      `Dư: ${formatQty(Math.abs(diff))}`
+                    ) : isReviewed ? (
+                      <>
+                        <Check className="w-3.5 h-3.5" />
+                        <span>Đã khớp</span>
+                      </>
+                    ) : (
+                      <span>Khớp</span>
+                    )}
+                  </button>
                 </div>
 
                 {/* Body: Tồn hệ thống vs Nhập tồn thực tế */}
                 <div className="pt-3 grid grid-cols-2 gap-3 items-center">
                   <div>
-                    <span className="text-[11px] text-slate-400 uppercase font-semibold block">Tồn PM hiện tại:</span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 uppercase font-semibold block">Tồn PM hiện tại:</span>
                     <span className={`text-base font-black ${darkMode ? 'text-white' : 'text-slate-900'}`}>
                       {formatQty(item.currentStock)} <span className="text-xs font-normal text-slate-400">{item.unit}</span>
                     </span>
                   </div>
 
                   <div>
-                    <span className="text-[11px] text-slate-400 uppercase font-semibold block mb-1">Tồn thực tế đếm được:</span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 uppercase font-semibold block mb-1">Tồn thực tế đếm được:</span>
                     <input 
                       type="number" 
+                      min={0}
                       step="any"
                       value={auditData[item.id] ?? ''}
-                      placeholder={item.currentStock.toString()}
+                      placeholder={formatQty(item.currentStock)}
+                      onWheel={(e) => e.currentTarget.blur()}
+                      onKeyDown={(e) => {
+                        if (e.key === '-' || e.key === 'e' || e.key === 'E') {
+                          e.preventDefault();
+                        }
+                      }}
                       onChange={(e) => handleActualChange(item.id, e.target.value)}
-                      className={`w-full px-3 py-2 text-center text-sm font-bold rounded-xl border focus:ring-2 focus:ring-blue-500 ${
+                      className={`w-full px-3 py-2 text-center text-sm font-bold rounded-xl border focus:ring-2 focus:ring-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${
                         darkMode 
                           ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-500' 
-                          : 'bg-slate-50 border-slate-300 text-slate-900 placeholder-slate-400'
+                          : 'bg-white border-slate-300 text-slate-900 placeholder-slate-400'
                       }`}
                     />
                   </div>
                 </div>
 
                 {/* Quick actions for mobile */}
-                <div className="flex items-center justify-end gap-1.5 mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-700/40">
-                  <span className="text-[10px] text-slate-400 mr-auto">Điền nhanh:</span>
+                <div className="flex items-center justify-end gap-1.5 mt-2.5 pt-2 border-t border-slate-200/60 dark:border-slate-700/40">
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400 mr-auto">Điền nhanh:</span>
                   <button
                     type="button"
-                    onClick={() => handleActualChange(item.id, item.currentStock.toString())}
-                    className={`px-2 py-1 rounded text-[11px] font-semibold border transition-colors ${
-                      darkMode ? 'border-slate-700 text-slate-300 hover:bg-slate-700' : 'border-slate-200 text-slate-600 hover:bg-slate-100'
+                    onClick={() => handleMarkMatch(item)}
+                    className={`px-2.5 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                      isReviewed && !isChanged
+                        ? 'bg-emerald-600 border-emerald-600 text-white'
+                        : darkMode ? 'border-slate-600 text-slate-200 hover:bg-slate-700' : 'bg-white border-slate-200 text-slate-700 hover:bg-emerald-50 hover:border-emerald-300'
                     }`}
                   >
                     = Tồn PM
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleActualChange(item.id, '0')}
-                    className={`px-2 py-1 rounded text-[11px] font-semibold border transition-colors ${
-                      darkMode ? 'border-slate-700 text-slate-300 hover:bg-slate-700' : 'border-slate-200 text-slate-600 hover:bg-slate-100'
+                    onClick={() => handleSetZero(item)}
+                    className={`px-2.5 py-1 rounded text-[11px] font-semibold border transition-colors cursor-pointer ${
+                      darkMode ? 'border-slate-600 text-slate-200 hover:bg-slate-700' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-100'
                     }`}
                   >
                     = 0
                   </button>
-                  {isModified && (
+                  {isReviewed && (
                     <button
                       type="button"
-                      onClick={() => {
-                        const next = { ...auditData };
-                        delete next[item.id];
-                        setAuditData(next);
-                      }}
-                      className="px-2 py-1 text-[11px] text-rose-500 hover:underline"
+                      onClick={() => handleClearItemReview(item.id)}
+                      className="px-2 py-1 text-[11px] font-semibold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
                     >
                       Bỏ sửa
                     </button>
@@ -5961,39 +6458,115 @@ function InventoryAudit({ items, categories, globalSearch, darkMode }: { items: 
               <th className={`px-6 py-4 text-xs font-bold uppercase tracking-wider ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Nhóm</th>
               <th className={`px-6 py-4 text-xs font-bold uppercase tracking-wider ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Đơn vị</th>
               <th className={`px-6 py-4 text-xs font-bold uppercase tracking-wider text-center ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Tồn hiện tại</th>
-              <th className={`px-6 py-4 text-xs font-bold uppercase tracking-wider text-center w-32 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Tồn thực tế</th>
-              <th className={`px-6 py-4 text-xs font-bold uppercase tracking-wider text-center ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Tiêu hao</th>
+              <th className={`px-6 py-4 text-xs font-bold uppercase tracking-wider text-center w-36 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Tồn thực tế</th>
+              <th className={`px-6 py-4 text-xs font-bold uppercase tracking-wider text-center ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Chênh lệch</th>
+              <th className={`px-6 py-4 text-xs font-bold uppercase tracking-wider text-center ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Duyệt nhanh</th>
             </tr>
           </thead>
           <tbody className={`divide-y ${darkMode ? 'divide-slate-700' : 'divide-slate-100'}`}>
-            {filteredItems.map(item => {
-              const auditVal = auditData[item.id];
-              const actual = auditVal === undefined || auditVal === '' ? item.currentStock : parseFloat(auditVal);
-              const diff = item.currentStock - actual;
-              const category = categories.find(c => c.id === item.categoryId);
-              
-              return (
-                <tr key={item.id} className={`transition-colors ${darkMode ? 'hover:bg-slate-700/50' : 'hover:bg-slate-50'}`}>
-                  <td className={`px-6 py-4 font-medium ${darkMode ? 'text-white' : 'text-slate-900'}`}>{item.name}</td>
-                  <td className={`px-6 py-4 text-sm ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>{category?.name}</td>
-                  <td className={`px-6 py-4 text-sm ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>{item.unit}</td>
-                  <td className={`px-6 py-4 font-bold text-center ${darkMode ? 'text-white' : 'text-slate-900'}`}>{formatQty(item.currentStock)}</td>
-                  <td className="px-6 py-4 text-center">
-                    <input 
-                      type="number" 
-                      step="any"
-                      value={auditData[item.id] ?? ''}
-                      placeholder={item.currentStock.toString()}
-                      onChange={(e) => handleActualChange(item.id, e.target.value)}
-                      className={`w-20 px-2 py-1 text-center border rounded focus:ring-2 focus:ring-blue-500 font-bold ${darkMode ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-500' : 'bg-white border-slate-200 text-slate-900'}`}
-                    />
-                  </td>
-                  <td className={`px-6 py-4 font-bold text-center ${diff > 0 ? 'text-orange-600' : diff < 0 ? 'text-emerald-600' : (darkMode ? 'text-slate-500' : 'text-slate-400')}`}>
-                    {diff > 0 ? `+${formatQty(diff)}` : formatQty(diff)}
-                  </td>
-                </tr>
-              );
-            })}
+            {filteredItems.length === 0 ? (
+              <tr>
+                <td colSpan={7} className={`px-6 py-10 text-center text-sm ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+                  Không tìm thấy vật tư nào phù hợp với bộ lọc hiện tại.
+                </td>
+              </tr>
+            ) : (
+              filteredItems.map(item => {
+                const auditVal = auditData[item.id];
+                const parsed = auditVal === undefined || auditVal === '' ? item.currentStock : parseFloat(auditVal);
+                const actual = isNaN(parsed) ? item.currentStock : parsed;
+                const diff = Number((item.currentStock - actual).toFixed(10));
+                const category = categories.find(c => c.id === item.categoryId);
+                const isReviewed = isItemReviewed(item.id);
+                const isChanged = Math.abs(diff) > 0.000001;
+
+                const rowClass = isReviewed
+                  ? isChanged
+                    ? (darkMode ? 'bg-amber-950/30 hover:bg-amber-950/45' : 'bg-amber-50/80 hover:bg-amber-100/70')
+                    : (darkMode ? 'bg-emerald-950/30 hover:bg-emerald-950/45' : 'bg-emerald-50/80 hover:bg-emerald-100/70')
+                  : (darkMode ? 'hover:bg-slate-700/50' : 'hover:bg-slate-50');
+
+                return (
+                  <tr key={item.id} className={`transition-colors ${rowClass}`}>
+                    <td className={`px-6 py-4 font-medium ${darkMode ? 'text-white' : 'text-slate-900'}`}>
+                      <div className="flex items-center gap-2">
+                        {isReviewed && (
+                          <span
+                            className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                              isChanged ? 'bg-amber-500' : 'bg-emerald-500'
+                            }`}
+                            title={isChanged ? 'Đã kiểm - Có chênh lệch' : 'Đã kiểm - Khớp'}
+                          />
+                        )}
+                        <span>{item.name}</span>
+                      </div>
+                    </td>
+                    <td className={`px-6 py-4 text-sm ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>{category?.name}</td>
+                    <td className={`px-6 py-4 text-sm ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>{item.unit}</td>
+                    <td className={`px-6 py-4 font-bold text-center ${darkMode ? 'text-white' : 'text-slate-900'}`}>{formatQty(item.currentStock)}</td>
+                    <td className="px-6 py-4 text-center">
+                      <input 
+                        type="number" 
+                        min={0}
+                        step="any"
+                        value={auditData[item.id] ?? ''}
+                        placeholder={formatQty(item.currentStock)}
+                        onWheel={(e) => e.currentTarget.blur()}
+                        onKeyDown={(e) => {
+                          if (e.key === '-' || e.key === 'e' || e.key === 'E') {
+                            e.preventDefault();
+                          }
+                        }}
+                        onChange={(e) => handleActualChange(item.id, e.target.value)}
+                        className={`w-24 px-2.5 py-1.5 text-center border rounded-lg focus:ring-2 focus:ring-blue-500 font-bold [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none ${
+                          darkMode ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-500' : 'bg-white border-slate-300 text-slate-900'
+                        }`}
+                      />
+                    </td>
+                    <td className={`px-6 py-4 font-bold text-center ${diff > 0 ? 'text-rose-600 dark:text-rose-400' : diff < 0 ? 'text-sky-600 dark:text-sky-400' : isReviewed ? 'text-emerald-600 dark:text-emerald-400' : (darkMode ? 'text-slate-500' : 'text-slate-400')}`}>
+                      {diff > 0 ? `Tiêu hao +${formatQty(diff)}` : diff < 0 ? `Dư ${formatQty(Math.abs(diff))}` : isReviewed ? '✓ Khớp' : '0'}
+                    </td>
+                    <td className="px-6 py-4 text-center">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleMatch(item, diff)}
+                          className={`px-2.5 py-1 rounded-lg text-xs font-bold border transition-all flex items-center gap-1 cursor-pointer ${
+                            isReviewed && !isChanged
+                              ? 'bg-emerald-600 border-emerald-600 text-white shadow-sm'
+                              : darkMode
+                              ? 'bg-slate-700 border-slate-600 text-slate-200 hover:bg-emerald-800'
+                              : 'bg-white border-slate-200 text-slate-700 hover:bg-emerald-50 hover:border-emerald-300 hover:text-emerald-700'
+                          }`}
+                        >
+                          {isReviewed && !isChanged && <Check className="w-3 h-3" />}
+                          <span>{isReviewed && !isChanged ? 'Đã khớp' : 'Khớp'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSetZero(item)}
+                          className={`px-2 py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
+                            darkMode ? 'border-slate-600 text-slate-300 hover:bg-slate-700' : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-100'
+                          }`}
+                        >
+                          = 0
+                        </button>
+                        {isReviewed && (
+                          <button
+                            type="button"
+                            onClick={() => handleClearItemReview(item.id)}
+                            className="px-2 py-1 text-xs font-semibold text-rose-500 hover:underline cursor-pointer"
+                            title="Bỏ đánh dấu / sửa"
+                          >
+                            Bỏ
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
           </tbody>
         </table>
       </div>
