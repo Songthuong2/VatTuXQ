@@ -2629,7 +2629,7 @@ function Dashboard({
             </div>
             <div className="h-80 min-h-[320px] w-full">
               {isChartReady && transactionHistory.length > 0 ? (
-                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200} debounce={100}>
+                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200} initialDimension={{ width: 500, height: 320 }} debounce={100}>
                   <AreaChart data={transactionHistory} margin={{ top: 10, right: 10, left: 0, bottom: 0 }}>
                     <defs>
                       <linearGradient id="colorIn" x1="0" y1="0" x2="0" y2="1">
@@ -2693,7 +2693,7 @@ function Dashboard({
             <p className={`text-xs mb-6 ${darkMode ? 'text-slate-500' : 'text-slate-500'}`}>Phân loại vật tư theo mức độ an toàn</p>
             <div className="flex-1 min-h-[250px] relative w-full">
               {isChartReady && statusData.length > 0 ? (
-                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200} debounce={100}>
+                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200} initialDimension={{ width: 320, height: 250 }} debounce={100}>
                   <PieChart>
                     <Pie
                       data={statusData}
@@ -2755,7 +2755,7 @@ function Dashboard({
             </div>
             <div className="h-96 min-h-[384px] w-full">
               {isChartReady && categoryData.length > 0 ? (
-                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200} debounce={100}>
+                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200} initialDimension={{ width: 500, height: 384 }} debounce={100}>
                   <BarChart data={categoryData.slice(0, 5)} layout="vertical" margin={{ left: 20, right: 20 }}>
                     <CartesianGrid strokeDasharray="3 3" horizontal={false} stroke={darkMode ? "#334155" : "#f1f5f9"} />
                     <XAxis type="number" hide />
@@ -8776,10 +8776,10 @@ function Reports({
             </h3>
             <p className={`text-xs mt-1 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Phân bổ giá trị tồn kho hiện tại</p>
           </div>
-          <div className="flex-1 relative min-h-[300px]">
+          <div className="flex-1 relative min-h-[300px] w-full">
             {isChartReady && categoryValueData.length > 0 ? (
               <>
-                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200} debounce={100}>
+                <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200} initialDimension={{ width: 500, height: 300 }} debounce={100}>
                   <PieChart>
                     <Pie
                       data={categoryValueData}
@@ -8847,9 +8847,9 @@ function Reports({
             </h3>
             <p className={`text-xs mt-1 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Top 10 vật tư biến động tiêu thụ mạnh nhất</p>
           </div>
-          <div className="flex-1 relative min-h-0">
+          <div className="flex-1 relative min-h-[300px] w-full">
             {isChartReady && itemComparisonData.length > 0 ? (
-              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200}>
+              <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={200} initialDimension={{ width: 500, height: 300 }} debounce={100}>
                 <BarChart data={itemComparisonData} margin={{ top: 40, right: 10, left: 0, bottom: 60 }}>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} stroke={darkMode ? "#334155" : "#f1f5f9"} />
                   <XAxis 
