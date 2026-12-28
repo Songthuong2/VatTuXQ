@@ -86,6 +86,8 @@ service cloud.firestore {
         && (!('batchNumber' in data) || (data.batchNumber is string && data.batchNumber.size() <= 100))
         && (!('batchExpiry' in data) || (data.batchExpiry is string && data.batchExpiry.size() <= 50))
         && (!('performer' in data) || (data.performer is string && data.performer.size() <= 100))
+        && (!('transactionDate' in data) || (data.transactionDate is string && data.transactionDate.size() == 10 && data.transactionDate.matches('^\\d{4}-\\d{2}-\\d{2}$')))
+        && (!('adjustClosingStock' in data) || data.adjustClosingStock is bool)
         && (!('note' in data) || (data.note is string && data.note.size() <= 500));
     }
 

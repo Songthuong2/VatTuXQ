@@ -632,9 +632,14 @@ export function exportLiveDatabaseToGoogleSheets(
     const item = items.find(i => i.id === t.itemId);
     const fromDept = departments.find(d => d.id === t.fromDeptId);
     const toDept = departments.find(d => d.id === t.toDeptId);
-    const dateStr = t.timestamp?.toDate ? t.timestamp.toDate().toLocaleString('vi-VN') : '';
+    const dateStr = t.transactionDate && /^\d{4}-\d{2}-\d{2}$/.test(t.transactionDate)
+      ? t.transactionDate.split('-').reverse().join('/')
+      : (t.timestamp?.toDate ? t.timestamp.toDate().toLocaleString('vi-VN') : '');
     const unitPrice = Number(t.unitPrice || item?.price || 0);
     const qty = Number(t.quantity || 0);
+    const noteText = t.adjustClosingStock === false
+      ? `[Không chỉnh tồn cuối tháng] ${t.note || ''}`.trim()
+      : (t.note || '');
     return {
       'MaPhieu': t.code || `GD-${String(idx + 1).padStart(4, '0')}`,
       'NgayThucHien': dateStr,
@@ -649,7 +654,7 @@ export function exportLiveDatabaseToGoogleSheets(
       'SoLo': t.batchNumber || '',
       'HanDung': t.batchExpiry || '',
       'NguoiThucHien': t.performer || '',
-      'LyDo_GhiChu': t.note || ''
+      'LyDo_GhiChu': noteText
     };
   });
   const wsTrans = XLSX.utils.json_to_sheet(transRows.length > 0 ? transRows : [{ 'MaPhieu': '', 'NgayThucHien': '', 'LoaiGiaoDich': '', 'MaVatTu': '', 'SoLuong': 0 }]);

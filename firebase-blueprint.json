@@ -67,6 +67,8 @@
         "batchExpiry": { "type": "string", "description": "HanDung - Expiry date of batch" },
         "performer": { "type": "string", "description": "NguoiThucHien - Staff performing transaction" },
         "timestamp": { "type": "object", "description": "NgayThucHien - Transaction timestamp" },
+        "transactionDate": { "type": "string", "format": "date", "description": "NgayGiaoDich - Effective import/export date (YYYY-MM-DD)", "maxLength": 10 },
+        "adjustClosingStock": { "type": "boolean", "description": "DieuChinhTonCuoiThang - Whether a past-month transaction adjusts closing/live stock" },
         "note": { "type": "string", "description": "LyDo_GhiChu - Optional note / reason" }
       },
       "required": ["itemId", "type", "quantity", "timestamp"]

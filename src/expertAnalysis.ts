@@ -120,7 +120,7 @@ export function parseDateFlexible(val: any): Date | null {
 
 export function parseTransactionDate(t: any): Date | null {
   if (!t) return null;
-  return parseDateFlexible(t.timestamp) || parseDateFlexible(t.date);
+  return parseDateFlexible(t.transactionDate) || parseDateFlexible(t.timestamp) || parseDateFlexible(t.date);
 }
 
 export function removeVietnameseTones(str: string): string {
@@ -662,7 +662,7 @@ export function buildInventoryAnalyticsContext(
   });
 
   for (const t of sortedTx) {
-    if (t?.type === 'OUT') {
+    if (t?.type === 'OUT' || (t?.type === 'IN' && t?.adjustClosingStock === false)) {
       const dept = t.department || 'Chung / Khác';
       deptOutTotals[dept] = Number(((deptOutTotals[dept] || 0) + Number(t.quantity || 0)).toFixed(2));
       if (recentOutTransactions.length < 40) {
@@ -709,7 +709,7 @@ export function generateExpertInventoryAnalysis(
   const nearingExpiryItems = analyzedItems.filter(a => a.hasNearing && !a.hasExpired);
   const safeItems = analyzedItems.filter(a => a.usableStock > a.minStock && !a.hasExpired);
 
-  const outTransactions = transactions.filter(t => t.type === 'OUT');
+  const outTransactions = transactions.filter(t => t.type === 'OUT' || (t.type === 'IN' && t.adjustClosingStock === false));
   const consumptionByItem: Record<string, { name: string; qty: number; unit: string }> = {};
   outTransactions.forEach(t => {
     const itemId = t.itemId || 'unknown';
@@ -1071,7 +1071,7 @@ function formatSingleItemExpertReport(
   }
 
   const itemOutTx = transactions
-    .filter(t => t?.type === 'OUT' && (t.itemId === matchedAnalysis.item?.id || removeVietnameseTones(t.itemName || '') === removeVietnameseTones(matchedAnalysis.name)))
+    .filter(t => (t?.type === 'OUT' || (t?.type === 'IN' && t?.adjustClosingStock === false)) && (t.itemId === matchedAnalysis.item?.id || removeVietnameseTones(t.itemName || '') === removeVietnameseTones(matchedAnalysis.name)))
     .sort((a, b) => (parseTransactionDate(b)?.getTime() || 0) - (parseTransactionDate(a)?.getTime() || 0))
     .slice(0, 5);
 

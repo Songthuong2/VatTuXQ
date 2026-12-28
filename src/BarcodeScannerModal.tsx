@@ -91,6 +91,18 @@ export function BarcodeScannerModal({
   const [txBatchExpiry, setTxBatchExpiry] = useState<string>('');
   const [txSelectedBatchId, setTxSelectedBatchId] = useState<string>('AUTO_FEFO');
   const [txNote, setTxNote] = useState<string>('');
+  const getTodayLocalStr = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const isPastMonthStr = (dateStr: string) => {
+    if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+    const [y, m] = dateStr.split('-').map(Number);
+    const now = new Date();
+    return y < now.getFullYear() || (y === now.getFullYear() && m < now.getMonth() + 1);
+  };
+  const [txDate, setTxDate] = useState<string>(() => getTodayLocalStr());
+  const [txAdjustClosingStock, setTxAdjustClosingStock] = useState<boolean>(true);
 
   // Link existing item state
   const [linkSearchTerm, setLinkSearchTerm] = useState<string>('');
@@ -105,6 +117,7 @@ export function BarcodeScannerModal({
   const [newItemMinStock, setNewItemMinStock] = useState<string>('0');
   const [newItemCurrentStock, setNewItemCurrentStock] = useState<string>('0');
   const [newItemExpiryDate, setNewItemExpiryDate] = useState<string>('');
+  const [newItemImportDate, setNewItemImportDate] = useState<string>(() => getTodayLocalStr());
   const [newItemManufacturer, setNewItemManufacturer] = useState<string>('');
   const [newItemPrice, setNewItemPrice] = useState<string>('0');
 
@@ -472,6 +485,8 @@ export function BarcodeScannerModal({
     setTxBatchExpiry('');
     setTxSelectedBatchId('AUTO_FEFO');
     setTxNote('');
+    setTxDate(getTodayLocalStr());
+    setTxAdjustClosingStock(true);
   };
 
   // Main barcode detection handler
@@ -508,6 +523,7 @@ export function BarcodeScannerModal({
       setNewItemMinStock('0');
       setNewItemCurrentStock('0');
       setNewItemExpiryDate('');
+      setNewItemImportDate(getTodayLocalStr());
       setNewItemManufacturer('');
       setNewItemPrice('0');
     }
@@ -589,12 +605,16 @@ export function BarcodeScannerModal({
       const currentStockNum = Math.max(0, parseFloat(newItemCurrentStock) || 0);
       const priceNum = Math.max(0, parseFloat(newItemPrice) || 0);
 
+      const effectiveImportDate = /^\d{4}-\d{2}-\d{2}$/.test(newItemImportDate || '')
+        ? newItemImportDate
+        : getTodayLocalStr();
+
       const initialBatches: ItemBatch[] = (currentStockNum > 0 || newItemExpiryDate) ? [{
         id: `batch-${Date.now()}`,
         batchNumber: 'Lô 01',
         quantity: currentStockNum,
         expiryDate: newItemExpiryDate,
-        importDate: new Date().toISOString().split('T')[0],
+        importDate: effectiveImportDate,
         note: 'Tạo nhanh từ Quét mã vạch'
       }] : [];
 
@@ -629,6 +649,8 @@ export function BarcodeScannerModal({
           batchNumber: 'Lô 01',
           batchExpiry: newItemExpiryDate,
           performer: currentUserName || 'Cán bộ kho',
+          transactionDate: effectiveImportDate,
+          adjustClosingStock: true,
           timestamp: serverTimestamp(),
           note: `Nhập kho ban đầu khi quét mã vạch ${scannedCode}`
         });
@@ -675,7 +697,13 @@ export function BarcodeScannerModal({
       return;
     }
 
-    if ((txType === 'OUT' || txType === 'TRANSFER') && qty > selectedItem.currentStock) {
+    const effectiveTxDate = /^\d{4}-\d{2}-\d{2}$/.test(txDate || '')
+      ? txDate
+      : getTodayLocalStr();
+    const isPastMonthSelected = isPastMonthStr(effectiveTxDate);
+    const effectiveAdjustClosingStock = isPastMonthSelected ? Boolean(txAdjustClosingStock) : true;
+
+    if (effectiveAdjustClosingStock && (txType === 'OUT' || txType === 'TRANSFER') && qty > selectedItem.currentStock) {
       toast.error(`Số lượng xuất (${formatQty(qty)}) vượt quá tồn kho hiện tại (${formatQty(selectedItem.currentStock)})!`);
       return;
     }
@@ -693,82 +721,84 @@ export function BarcodeScannerModal({
       let recordedBatchExpiry = txBatchExpiry.trim();
       let recordedBatchId = '';
 
-      if (txType === 'IN') {
-        const targetExpiry = recordedBatchExpiry;
-        const existingIdx = batches.findIndex(b => (b.expiryDate || '').trim() === targetExpiry);
+      if (effectiveAdjustClosingStock) {
+        if (txType === 'IN') {
+          const targetExpiry = recordedBatchExpiry;
+          const existingIdx = batches.findIndex(b => (b.expiryDate || '').trim() === targetExpiry);
 
-        if (existingIdx >= 0) {
-          const matched = batches[existingIdx];
-          const updatedQty = Number((matched.quantity + qty).toFixed(10));
-          batches[existingIdx] = {
-            ...matched,
-            quantity: updatedQty
-          };
-          recordedBatchNumber = matched.batchNumber;
-          recordedBatchExpiry = matched.expiryDate || '';
-          recordedBatchId = matched.id;
-        } else {
-          let lotName = recordedBatchNumber;
-          if (!lotName) {
-            let nextNum = batches.length + 1;
-            lotName = `Lô ${String(nextNum).padStart(2, '0')}`;
-            while (batches.some(b => b.batchNumber.trim().toLowerCase() === lotName.toLowerCase())) {
-              nextNum++;
-              lotName = `Lô ${String(nextNum).padStart(2, '0')}`;
-            }
-          }
-          const newBatchId = `batch-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`;
-          batches.push({
-            id: newBatchId,
-            batchNumber: lotName,
-            quantity: qty,
-            expiryDate: targetExpiry,
-            importDate: new Date().toISOString().split('T')[0],
-            note: txNote ? `Quét mã: ${txNote}` : 'Nhập qua quét mã vạch'
-          });
-          recordedBatchNumber = lotName;
-          recordedBatchExpiry = targetExpiry;
-          recordedBatchId = newBatchId;
-        }
-      } else {
-        // OUT or TRANSFER: specific batch or Auto-FEFO lot deduction
-        if (txSelectedBatchId && txSelectedBatchId !== 'AUTO_FEFO') {
-          const bIdx = batches.findIndex(b => b.id === txSelectedBatchId);
-          if (bIdx >= 0) {
-            if (batches[bIdx].quantity < qty) {
-              toast.error(`Số lượng (${formatQty(qty)}) vượt quá tồn của ${batches[bIdx].batchNumber} (${formatQty(batches[bIdx].quantity)})!`);
-              setIsProcessing(false);
-              return;
-            }
-            batches[bIdx] = {
-              ...batches[bIdx],
-              quantity: Number((batches[bIdx].quantity - qty).toFixed(10))
+          if (existingIdx >= 0) {
+            const matched = batches[existingIdx];
+            const updatedQty = Number((matched.quantity + qty).toFixed(10));
+            batches[existingIdx] = {
+              ...matched,
+              quantity: updatedQty
             };
-            recordedBatchId = batches[bIdx].id;
-            recordedBatchNumber = batches[bIdx].batchNumber;
-            recordedBatchExpiry = batches[bIdx].expiryDate || '';
+            recordedBatchNumber = matched.batchNumber;
+            recordedBatchExpiry = matched.expiryDate || '';
+            recordedBatchId = matched.id;
+          } else {
+            let lotName = recordedBatchNumber;
+            if (!lotName) {
+              let nextNum = batches.length + 1;
+              lotName = `Lô ${String(nextNum).padStart(2, '0')}`;
+              while (batches.some(b => b.batchNumber.trim().toLowerCase() === lotName.toLowerCase())) {
+                nextNum++;
+                lotName = `Lô ${String(nextNum).padStart(2, '0')}`;
+              }
+            }
+            const newBatchId = `batch-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`;
+            batches.push({
+              id: newBatchId,
+              batchNumber: lotName,
+              quantity: qty,
+              expiryDate: targetExpiry,
+              importDate: effectiveTxDate,
+              note: txNote ? `Quét mã: ${txNote}` : 'Nhập qua quét mã vạch'
+            });
+            recordedBatchNumber = lotName;
+            recordedBatchExpiry = targetExpiry;
+            recordedBatchId = newBatchId;
           }
-        }
-
-        if (!recordedBatchId) {
-          let rem = qty;
-          const sorted = [...batches].sort((a, b) => (a.expiryDate || '9999-99-99').localeCompare(b.expiryDate || '9999-99-99'));
-          const deductedLots: string[] = [];
-
-          for (const sb of sorted) {
-            if (rem <= 0) break;
-            const orig = batches.find(o => o.id === sb.id);
-            if (!orig || orig.quantity <= 0) continue;
-            const dec = Math.min(orig.quantity, rem);
-            orig.quantity = Number((orig.quantity - dec).toFixed(10));
-            rem = Number((rem - dec).toFixed(10));
-            deductedLots.push(orig.batchNumber);
-            if (!recordedBatchId) {
-              recordedBatchId = orig.id;
-              recordedBatchExpiry = orig.expiryDate || '';
+        } else {
+          // OUT or TRANSFER: specific batch or Auto-FEFO lot deduction
+          if (txSelectedBatchId && txSelectedBatchId !== 'AUTO_FEFO') {
+            const bIdx = batches.findIndex(b => b.id === txSelectedBatchId);
+            if (bIdx >= 0) {
+              if (batches[bIdx].quantity < qty) {
+                toast.error(`Số lượng (${formatQty(qty)}) vượt quá tồn của ${batches[bIdx].batchNumber} (${formatQty(batches[bIdx].quantity)})!`);
+                setIsProcessing(false);
+                return;
+              }
+              batches[bIdx] = {
+                ...batches[bIdx],
+                quantity: Number((batches[bIdx].quantity - qty).toFixed(10))
+              };
+              recordedBatchId = batches[bIdx].id;
+              recordedBatchNumber = batches[bIdx].batchNumber;
+              recordedBatchExpiry = batches[bIdx].expiryDate || '';
             }
           }
-          recordedBatchNumber = deductedLots.join(', ') || 'FEFO';
+
+          if (!recordedBatchId) {
+            let rem = qty;
+            const sorted = [...batches].sort((a, b) => (a.expiryDate || '9999-99-99').localeCompare(b.expiryDate || '9999-99-99'));
+            const deductedLots: string[] = [];
+
+            for (const sb of sorted) {
+              if (rem <= 0) break;
+              const orig = batches.find(o => o.id === sb.id);
+              if (!orig || orig.quantity <= 0) continue;
+              const dec = Math.min(orig.quantity, rem);
+              orig.quantity = Number((orig.quantity - dec).toFixed(10));
+              rem = Number((rem - dec).toFixed(10));
+              deductedLots.push(orig.batchNumber);
+              if (!recordedBatchId) {
+                recordedBatchId = orig.id;
+                recordedBatchExpiry = orig.expiryDate || '';
+              }
+            }
+            recordedBatchNumber = deductedLots.join(', ') || 'FEFO';
+          }
         }
       }
 
@@ -792,27 +822,42 @@ export function BarcodeScannerModal({
         batchExpiry: recordedBatchExpiry,
         note: txNote ? `[Quét mã ${scannedCode}] ${txNote}` : `Giao dịch qua quét mã vạch ${scannedCode}`,
         performer: currentUserName || 'Cán bộ kho',
+        transactionDate: effectiveTxDate,
+        adjustClosingStock: effectiveAdjustClosingStock,
         timestamp: serverTimestamp()
       });
 
-      // 2. Update item document
-      await updateDoc(doc(db, 'items', selectedItem.id), {
-        batches,
-        currentStock: newStock,
-        expiryDate: newExpiryDate
-      });
+      // 2. Update item document only when adjusting closing/live stock
+      if (effectiveAdjustClosingStock) {
+        await updateDoc(doc(db, 'items', selectedItem.id), {
+          batches,
+          currentStock: newStock,
+          expiryDate: newExpiryDate
+        });
+      }
 
       const typeLabel = txType === 'IN' ? 'Nhập kho' : txType === 'OUT' ? 'Xuất kho' : 'Chuyển kho';
-      toast.success(`Đã thực hiện ${typeLabel} thành công: ${formatQty(qty)} ${selectedItem.unit}!`);
+      if (!effectiveAdjustClosingStock) {
+        const [yy, mm] = effectiveTxDate.split('-');
+        toast.success(
+          txType === 'IN'
+            ? `Đã ghi nhận nhập ${formatQty(qty)} ${selectedItem.unit} ngày ${formatDate(effectiveTxDate)}. Tồn cuối tháng ${mm}/${yy} giữ nguyên và tiêu hao cộng thêm +${formatQty(qty)}!`
+            : `Đã ghi nhận ${typeLabel.toLowerCase()} ${formatQty(qty)} ${selectedItem.unit} ngày ${formatDate(effectiveTxDate)}. Tồn cuối tháng ${mm}/${yy} giữ nguyên!`
+        );
+      } else {
+        toast.success(`Đã thực hiện ${typeLabel} thành công: ${formatQty(qty)} ${selectedItem.unit} (ngày ${formatDate(effectiveTxDate)})!`);
+      }
 
       // Update local item representation
-      const updatedItem: Item = {
-        ...selectedItem,
-        batches,
-        currentStock: newStock,
-        expiryDate: newExpiryDate
-      };
-      setSelectedItem(updatedItem);
+      if (effectiveAdjustClosingStock) {
+        const updatedItem: Item = {
+          ...selectedItem,
+          batches,
+          currentStock: newStock,
+          expiryDate: newExpiryDate
+        };
+        setSelectedItem(updatedItem);
+      }
 
       // Return to matched overview
       setWorkflowState('matched');
@@ -821,6 +866,8 @@ export function BarcodeScannerModal({
       setTxBatchNumber('');
       setTxBatchExpiry('');
       setTxSelectedBatchId('AUTO_FEFO');
+      setTxDate(getTodayLocalStr());
+      setTxAdjustClosingStock(true);
     } catch (err: any) {
       toast.error('Lỗi khi thực hiện giao dịch: ' + (err?.message || 'Vui lòng thử lại'));
       handleFirestoreError(err, OperationType.WRITE, `transactions/items/${selectedItem.id}`);
@@ -1305,6 +1352,80 @@ export function BarcodeScannerModal({
                   Quay lại
                 </button>
               </div>
+
+              {/* Transaction Date Input */}
+              <div>
+                <label className="text-xs font-bold uppercase text-slate-400 block mb-1">
+                  Ngày {txType === 'IN' ? 'nhập' : txType === 'OUT' ? 'xuất' : 'chuyển'} vật tư *
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={txDate}
+                  onChange={(e) => {
+                    const nextDate = e.target.value;
+                    setTxDate(nextDate);
+                    if (!isPastMonthStr(nextDate)) {
+                      setTxAdjustClosingStock(true);
+                    }
+                  }}
+                  className={`w-full px-3 py-2 text-xs font-bold rounded-xl border focus:ring-2 focus:ring-blue-500 outline-none ${
+                    darkMode ? 'bg-slate-800 border-slate-700 text-white' : 'bg-white border-slate-300 text-slate-900'
+                  }`}
+                />
+                {txDate && !isPastMonthStr(txDate) && (() => {
+                  const [yy, mm] = txDate.split('-');
+                  return (
+                    <span className={`text-[10px] mt-1 block ${darkMode ? 'text-blue-300' : 'text-blue-600'}`}>
+                      Tháng {mm}/{yy} chưa kết thúc: tự động khớp ngày {formatDate(txDate)} và cập nhật tồn kho (không cần tích điều chỉnh tồn cuối tháng).
+                    </span>
+                  );
+                })()}
+              </div>
+
+              {isPastMonthStr(txDate) && (() => {
+                const parsedQty = parseFloat(txQuantity) || 0;
+                const currentStock = Number(selectedItem.currentStock ?? 0);
+                const [yy, mm] = txDate.split('-');
+                const monthLabel = `${mm}/${yy}`;
+                const nextStock = txType === 'IN'
+                  ? Number((currentStock + parsedQty).toFixed(10))
+                  : Math.max(0, Number((currentStock - parsedQty).toFixed(10)));
+                return (
+                  <div className={`p-3 rounded-xl border ${
+                    txAdjustClosingStock
+                      ? (darkMode ? 'bg-blue-950/40 border-blue-800' : 'bg-blue-50/80 border-blue-200')
+                      : (darkMode ? 'bg-amber-950/40 border-amber-800' : 'bg-amber-50 border-amber-200')
+                  }`}>
+                    <label className="flex items-start gap-2 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={txAdjustClosingStock}
+                        onChange={(e) => setTxAdjustClosingStock(e.target.checked)}
+                        className="mt-0.5 w-4 h-4 rounded border-slate-300 text-blue-600 shrink-0 cursor-pointer"
+                      />
+                      <div className="flex-1 text-[11px]">
+                        <div className="font-bold flex items-center gap-1.5 flex-wrap">
+                          <span>Điều chỉnh lượng tồn cuối tháng</span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-900/70 dark:text-amber-200 font-semibold">
+                            Tháng {monthLabel} đã kết thúc
+                          </span>
+                        </div>
+                        <p className={`mt-1 leading-relaxed ${darkMode ? 'text-slate-300' : 'text-slate-600'}`}>
+                          {txAdjustClosingStock
+                            ? (txType === 'IN'
+                              ? `Tồn cuối tháng ${monthLabel} tăng từ ${formatQty(currentStock)} → ${formatQty(nextStock)} ${selectedItem.unit}.`
+                              : `Tồn cuối tháng ${monthLabel} giảm từ ${formatQty(currentStock)} → ${formatQty(nextStock)} ${selectedItem.unit}.`)
+                            : (txType === 'IN'
+                              ? `Tồn cuối tháng ${monthLabel} giữ nguyên ${formatQty(currentStock)} ${selectedItem.unit}, tiêu hao cộng thêm +${formatQty(parsedQty)}.`
+                              : `Tồn cuối tháng ${monthLabel} giữ nguyên ${formatQty(currentStock)} ${selectedItem.unit}, vẫn ghi nhận ${formatQty(parsedQty)} trong tháng ${monthLabel}.`)
+                          }
+                        </p>
+                      </div>
+                    </label>
+                  </div>
+                );
+              })()}
 
               {/* Quantity Input */}
               <div>
@@ -1893,6 +2014,26 @@ export function BarcodeScannerModal({
                     }`}
                   />
                 </div>
+              </div>
+
+              {/* Import Date */}
+              <div>
+                <label className="text-[11px] font-bold uppercase text-slate-400 block mb-1">
+                  Ngày nhập kho:
+                </label>
+                <input
+                  type="date"
+                  value={newItemImportDate}
+                  onChange={(e) => setNewItemImportDate(e.target.value)}
+                  className={`w-full px-3 py-2 text-xs font-bold rounded-xl border focus:ring-2 focus:ring-emerald-500 outline-none ${
+                    darkMode ? 'bg-slate-800 border-slate-700 text-white' : 'bg-white border-slate-300 text-slate-900'
+                  }`}
+                />
+                {newItemImportDate && !isPastMonthStr(newItemImportDate) && (
+                  <span className={`text-[10px] mt-1 block ${darkMode ? 'text-blue-300' : 'text-blue-600'}`}>
+                    Tự động khớp ngày nhập vào tháng hiện tại (không cần tích điều chỉnh tồn cuối tháng).
+                  </span>
+                )}
               </div>
 
               {/* Submit Buttons */}

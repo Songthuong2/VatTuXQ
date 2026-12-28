@@ -58,7 +58,9 @@ import {
   ScanLine,
   QrCode,
   Save,
-  RotateCcw
+  RotateCcw,
+  Eye,
+  EyeOff
 } from 'lucide-react';
 import { BarcodeScannerModal } from './BarcodeScannerModal';
 import { PWAInstallButton, OfflineIndicator } from './PWAInstallPrompt';
@@ -183,6 +185,8 @@ export interface Transaction {
   batchExpiry?: string;
   performer?: string;
   timestamp: any;
+  transactionDate?: string;
+  adjustClosingStock?: boolean;
   note?: string;
 }
 
@@ -630,6 +634,60 @@ const formatTimestamp = (timestamp: any) => {
   const minutes = String(date.getMinutes()).padStart(2, '0');
   const seconds = String(date.getSeconds()).padStart(2, '0');
   return `${day}/${month}/${year} ${hours}:${minutes}:${seconds}`;
+};
+
+const getRawTransactionTimestampMs = (t: any): number => {
+  if (!t?.timestamp) return 0;
+  if (typeof t.timestamp.toDate === 'function') return t.timestamp.toDate().getTime();
+  if (t.timestamp.seconds !== undefined) return t.timestamp.seconds * 1000;
+  const ts = new Date(t.timestamp).getTime();
+  if (!isNaN(ts)) return ts;
+  const dateStr = String(t.timestamp);
+  const ddmmyyyy = dateStr.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(.*)$/);
+  if (ddmmyyyy) {
+    const [, d, m, y, rest] = ddmmyyyy;
+    return new Date(`${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}${rest || ''}`).getTime();
+  }
+  return 0;
+};
+
+const getTransactionEffectiveMs = (t: any): number => {
+  if (t?.transactionDate && typeof t.transactionDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.transactionDate)) {
+    const [y, m, d] = t.transactionDate.split('-').map(Number);
+    return new Date(y, m - 1, d, 12, 0, 0, 0).getTime();
+  }
+  return getRawTransactionTimestampMs(t);
+};
+
+const getTransactionEffectiveDateStr = (t: any): string => {
+  if (t?.transactionDate && typeof t.transactionDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(t.transactionDate)) {
+    return t.transactionDate;
+  }
+  const ms = getRawTransactionTimestampMs(t);
+  return ms > 0 ? getLocalFormattedDate(new Date(ms)) : '';
+};
+
+const isPastCalendarMonth = (dateStr: string): boolean => {
+  if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return false;
+  const [y, m] = dateStr.split('-').map(Number);
+  const now = new Date();
+  const nowY = now.getFullYear();
+  const nowM = now.getMonth() + 1;
+  return y < nowY || (y === nowY && m < nowM);
+};
+
+const formatTransactionDisplayDate = (t: Transaction): string => {
+  if (t?.transactionDate && /^\d{4}-\d{2}-\d{2}$/.test(t.transactionDate)) {
+    return formatDate(t.transactionDate);
+  }
+  return formatTimestamp(t?.timestamp);
+};
+
+const isTransactionConsumption = (t: Partial<Transaction> | any): boolean => {
+  if (!t) return false;
+  if (t.type === 'OUT') return true;
+  if (t.type === 'IN' && t.adjustClosingStock === false) return true;
+  return false;
 };
 
 export default function App() {
@@ -2327,18 +2385,16 @@ function Dashboard({
   const last7Days = Array.from({ length: 7 }, (_, i) => {
     const d = new Date();
     d.setDate(d.getDate() - (6 - i));
-    return d.toISOString().split('T')[0];
+    return getLocalFormattedDate(d);
   });
 
   const transactionHistory = last7Days.map(date => {
-    const dayTransactions = transactions.filter(t => {
-      const tDate = t.timestamp?.toDate ? t.timestamp.toDate().toISOString().split('T')[0] : '';
-      return tDate === date;
-    });
+    const dayTransactions = transactions.filter(t => getTransactionEffectiveDateStr(t) === date);
     const nhập = dayTransactions.filter(t => t.type === 'IN').reduce((sum, t) => sum + t.quantity, 0);
-    const xuất = dayTransactions.filter(t => t.type === 'OUT').reduce((sum, t) => sum + t.quantity, 0);
+    const xuất = dayTransactions.filter(t => isTransactionConsumption(t)).reduce((sum, t) => sum + t.quantity, 0);
+    const [y, m, day] = date.split('-').map(Number);
     return {
-      date: new Date(date).toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }),
+      date: new Date(y, m - 1, day).toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }),
       nhập,
       xuất
     };
@@ -2347,7 +2403,7 @@ function Dashboard({
   // Top Consumed Items
   const topConsumed = Array.from(
     transactions
-      .filter(t => t.type === 'OUT')
+      .filter(t => isTransactionConsumption(t))
       .reduce((acc, t) => {
         const item = filteredItems.find(i => i.id === t.itemId);
         if (!item && globalSearch) return acc; // Filter out if not in search results
@@ -2826,8 +2882,15 @@ function Dashboard({
                     <ArrowUpRight className="w-4 h-4 text-slate-400 group-hover:text-amber-600" />
                   </motion.div>
                 ))}
-                {transactions.slice(0, 3).map((t, idx) => {
+                {[...transactions]
+                  .sort((a, b) => {
+                    const diff = getTransactionEffectiveMs(b) - getTransactionEffectiveMs(a);
+                    return diff !== 0 ? diff : getRawTransactionTimestampMs(b) - getRawTransactionTimestampMs(a);
+                  })
+                  .slice(0, 3)
+                  .map((t, idx) => {
                   const item = items.find(i => i.id === t.itemId);
+                  const effMs = getTransactionEffectiveMs(t);
                   return (
                     <motion.div 
                       key={`trans-${t.id}`}
@@ -2845,7 +2908,7 @@ function Dashboard({
                         <p className={`text-xs ${darkMode ? 'text-slate-500' : 'text-slate-500'}`}>{t.type === 'IN' ? 'Nhập kho' : 'Xuất kho'}: <span className={`font-bold ${t.type === 'IN' ? 'text-blue-600' : 'text-emerald-600'}`}>{formatQty(t.quantity)} {item?.unit}</span></p>
                       </div>
                       <div className="text-right">
-                        <span className={`text-[10px] font-bold block uppercase ${darkMode ? 'text-slate-500' : 'text-slate-400'}`}>{new Date(t.timestamp?.toDate ? t.timestamp.toDate() : t.timestamp).toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' })}</span>
+                        <span className={`text-[10px] font-bold block uppercase ${darkMode ? 'text-slate-500' : 'text-slate-400'}`}>{effMs > 0 ? new Date(effMs).toLocaleDateString('vi-VN', { day: '2-digit', month: '2-digit' }) : '-'}</span>
                         <Clock className={`w-3 h-3 ml-auto mt-1 ${darkMode ? 'text-slate-600' : 'text-slate-300'}`} />
                       </div>
                     </motion.div>
@@ -3018,6 +3081,7 @@ function Inventory({ items, transactions, categories, departments, globalSearch,
     currentStock: '0', 
     batchNumber: '',
     expiryDate: '', 
+    importDate: getLocalFormattedDate(new Date()),
     price: '0',
     note: ''
   });
@@ -3167,7 +3231,7 @@ function Inventory({ items, transactions, categories, departments, globalSearch,
   }, [newItem.name, newItem.categoryId, items, showAdd]);
 
   const handleSelectSuggestion = (item: Item) => {
-    setNewItem({
+    setNewItem(prev => ({
       name: item.name,
       code: item.code || '',
       barcode: item.barcode || '',
@@ -3180,9 +3244,10 @@ function Inventory({ items, transactions, categories, departments, globalSearch,
       currentStock: item.currentStock.toString(),
       batchNumber: item.batches?.[0]?.batchNumber || '',
       expiryDate: item.expiryDate || '',
+      importDate: prev.importDate || getLocalFormattedDate(new Date()),
       price: (item.price || 0).toString(),
       note: item.note || ''
-    });
+    }));
     setShowSuggestions(false);
   };
   
@@ -3240,13 +3305,16 @@ function Inventory({ items, transactions, categories, departments, globalSearch,
       const currentStock = parseFloat(newItem.currentStock) || 0;
       const price = parseFloat(newItem.price) || 0;
 
+      const effectiveImportDate = /^\d{4}-\d{2}-\d{2}$/.test(newItem.importDate || '')
+        ? newItem.importDate
+        : getLocalFormattedDate(new Date());
       const initialBatchNumber = newItem.batchNumber.trim() || 'Lô 01';
       const initialBatches: ItemBatch[] = (currentStock > 0 || newItem.expiryDate) ? [{
         id: `batch-${Date.now()}`,
         batchNumber: initialBatchNumber,
         quantity: currentStock,
         expiryDate: newItem.expiryDate || '',
-        importDate: new Date().toISOString().split('T')[0],
+        importDate: effectiveImportDate,
         note: 'Lô tạo khi thêm mới'
       }] : [];
 
@@ -3280,6 +3348,8 @@ function Inventory({ items, transactions, categories, departments, globalSearch,
           batchNumber: initialBatchNumber,
           batchExpiry: newItem.expiryDate,
           toDeptId: newItem.departmentId,
+          transactionDate: effectiveImportDate,
+          adjustClosingStock: true,
           timestamp: serverTimestamp(),
           note: 'Nhập kho ban đầu'
         });
@@ -3299,6 +3369,7 @@ function Inventory({ items, transactions, categories, departments, globalSearch,
         currentStock: '0', 
         batchNumber: '',
         expiryDate: '', 
+        importDate: getLocalFormattedDate(new Date()),
         price: '0',
         note: ''
       });
@@ -4217,10 +4288,19 @@ function Inventory({ items, transactions, categories, departments, globalSearch,
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className={`block text-xs font-semibold mb-1 ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>Đơn giá (VNĐ)</label>
                   <input type="number" step="any" className={`w-full px-3 py-2 border rounded-xl text-sm focus:ring-2 focus:ring-blue-500 outline-none ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'}`} value={newItem.price} onChange={e => setNewItem({...newItem, price: e.target.value})} />
+                </div>
+                <div>
+                  <label className={`block text-xs font-semibold mb-1 ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>Ngày nhập kho</label>
+                  <input type="date" className={`w-full px-3 py-2 border rounded-xl text-sm focus:ring-2 focus:ring-blue-500 outline-none ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'}`} value={newItem.importDate} onChange={e => setNewItem({...newItem, importDate: e.target.value})} />
+                  {newItem.importDate && !isPastCalendarMonth(newItem.importDate) && (
+                    <span className={`text-[10px] block mt-1 ${darkMode ? 'text-blue-300' : 'text-blue-600'}`}>
+                      Tự động khớp ngày nhập vào tháng hiện tại (không cần tích điều chỉnh tồn cuối tháng).
+                    </span>
+                  )}
                 </div>
                 <div>
                   <label className={`block text-xs font-semibold mb-1 ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>Số lô ban đầu</label>
@@ -4736,6 +4816,8 @@ function Transactions({ transactions, items, departments, categories, globalSear
     batchId: '', 
     batchNumber: '', 
     batchExpiry: '', 
+    transactionDate: getLocalFormattedDate(new Date()),
+    adjustClosingStock: true,
     note: '' 
   });
   const [itemSearchTerm, setItemSearchTerm] = useState('');
@@ -4744,11 +4826,49 @@ function Transactions({ transactions, items, departments, categories, globalSear
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [transactionToDelete, setTransactionToDelete] = useState<Transaction | null>(null);
 
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
-  const [filterDeptId, setFilterDeptId] = useState('');
+  const getMonthRange = (monthValue: string) => {
+    const [y, m] = monthValue.split('-').map(Number);
+    const lastDay = new Date(y, m, 0).getDate();
+    return {
+      start: `${monthValue}-01`,
+      end: `${monthValue}-${String(lastDay).padStart(2, '0')}`
+    };
+  };
 
-  const filteredTransactions = useMemo(() => {
+  const getInitialMonthStr = () => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  };
+
+  const [selectedMonth, setSelectedMonth] = useState<string>(() => getInitialMonthStr());
+  const [startDate, setStartDate] = useState<string>(() => getMonthRange(getInitialMonthStr()).start);
+  const [endDate, setEndDate] = useState<string>(() => getMonthRange(getInitialMonthStr()).end);
+  const [filterDeptId, setFilterDeptId] = useState('');
+  const [filterType, setFilterType] = useState<'ALL' | 'IN' | 'OUT' | 'TRANSFER'>('ALL');
+
+  const applyMonthFilter = (monthValue: string) => {
+    setSelectedMonth(monthValue);
+    if (!monthValue || !/^\d{4}-\d{2}$/.test(monthValue)) {
+      setStartDate('');
+      setEndDate('');
+      return;
+    }
+    const { start, end } = getMonthRange(monthValue);
+    setStartDate(start);
+    setEndDate(end);
+  };
+
+  const shiftSelectedMonth = (offsetMonths: number) => {
+    const baseMonth = /^\d{4}-\d{2}$/.test(selectedMonth)
+      ? selectedMonth
+      : (/^\d{4}-\d{2}/.test(startDate) ? startDate.slice(0, 7) : getInitialMonthStr());
+    const [y, m] = baseMonth.split('-').map(Number);
+    const d = new Date(y, m - 1 + offsetMonths, 1);
+    const nextMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    applyMonthFilter(nextMonth);
+  };
+
+  const baseFilteredTransactions = useMemo(() => {
     let filtered = transactions;
 
     if (filterDeptId) {
@@ -4767,33 +4887,38 @@ function Transactions({ transactions, items, departments, categories, globalSear
       });
     }
 
-    const getTs = (t: any) => {
-      if (!t.timestamp) return 0;
-      if (typeof t.timestamp.toDate === 'function') return t.timestamp.toDate().getTime();
-      if (t.timestamp.seconds !== undefined) return t.timestamp.seconds * 1000;
-      const ts = new Date(t.timestamp).getTime();
-      if (!isNaN(ts)) return ts;
-      const dateStr = String(t.timestamp);
-      const ddmmyyyy = dateStr.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(.*)$/);
-      if (ddmmyyyy) {
-        const [_, d, m, y, rest] = ddmmyyyy;
-        return new Date(`${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}${rest || ''}`).getTime();
-      }
-      return 0;
-    };
-
     if (startDate) {
       const start = new Date(startDate + 'T00:00:00').getTime();
-      filtered = filtered.filter(t => getTs(t) >= start);
+      filtered = filtered.filter(t => getTransactionEffectiveMs(t) >= start);
     }
 
     if (endDate) {
       const end = new Date(endDate + 'T23:59:59').getTime();
-      filtered = filtered.filter(t => getTs(t) <= end);
+      filtered = filtered.filter(t => getTransactionEffectiveMs(t) <= end);
     }
 
-    return filtered;
+    return [...filtered].sort((a, b) => {
+      const diff = getTransactionEffectiveMs(b) - getTransactionEffectiveMs(a);
+      return diff !== 0 ? diff : getRawTransactionTimestampMs(b) - getRawTransactionTimestampMs(a);
+    });
   }, [transactions, items, globalSearch, startDate, endDate, filterDeptId]);
+
+  const typeCounts = useMemo(() => {
+    let inCount = 0;
+    let outCount = 0;
+    let transferCount = 0;
+    baseFilteredTransactions.forEach(t => {
+      if (t.type === 'IN') inCount++;
+      else if (t.type === 'OUT') outCount++;
+      else if (t.type === 'TRANSFER') transferCount++;
+    });
+    return { ALL: baseFilteredTransactions.length, IN: inCount, OUT: outCount, TRANSFER: transferCount };
+  }, [baseFilteredTransactions]);
+
+  const filteredTransactions = useMemo(() => {
+    if (filterType === 'ALL') return baseFilteredTransactions;
+    return baseFilteredTransactions.filter(t => t.type === filterType);
+  }, [baseFilteredTransactions, filterType]);
 
   useEffect(() => {
     if (itemSearchTerm.trim().length > 0 && showAdd) {
@@ -4837,81 +4962,103 @@ function Transactions({ transactions, items, departments, categories, globalSear
       return;
     }
 
+    const effectiveDateStr = /^\d{4}-\d{2}-\d{2}$/.test(newTrans.transactionDate || '')
+      ? newTrans.transactionDate
+      : getLocalFormattedDate(new Date());
+    const isPastMonthSelected = isPastCalendarMonth(effectiveDateStr);
+    const effectiveAdjustClosingStock = isPastMonthSelected ? Boolean(newTrans.adjustClosingStock) : true;
+
     let batches = [...getItemBatches(item)];
     let recordedBatchNumber = newTrans.batchNumber.trim();
     let recordedBatchExpiry = newTrans.batchExpiry.trim();
     let recordedBatchId = newTrans.batchId || '';
     let successDetailMsg = '';
 
-    if (newTrans.type === 'IN') {
-      const targetExpiry = recordedBatchExpiry; // normalized "YYYY-MM-DD" or "" (no expiry)
+    if (effectiveAdjustClosingStock) {
+      if (newTrans.type === 'IN') {
+        const targetExpiry = recordedBatchExpiry; // normalized "YYYY-MM-DD" or "" (no expiry)
 
-      // Match existing batch by EXPIRY DATE:
-      // (both have the same non-empty date, OR both have no expiry date ""/undefined)
-      const existingIdx = batches.findIndex(b => (b.expiryDate || '').trim() === targetExpiry);
+        // Match existing batch by EXPIRY DATE:
+        // (both have the same non-empty date, OR both have no expiry date ""/undefined)
+        const existingIdx = batches.findIndex(b => (b.expiryDate || '').trim() === targetExpiry);
 
-      if (existingIdx >= 0) {
-        // MATCH FOUND: Auto-merge into existing batch!
-        const matched = batches[existingIdx];
-        const updatedQty = Number((matched.quantity + quantity).toFixed(10));
-        batches[existingIdx] = {
-          ...matched,
-          quantity: updatedQty
-        };
-        recordedBatchNumber = matched.batchNumber;
-        recordedBatchExpiry = matched.expiryDate || '';
-        recordedBatchId = matched.id;
-        successDetailMsg = `Đã tự động cộng gộp ${formatQty(quantity)} ${item.unit} vào "${matched.batchNumber}" (HSD: ${matched.expiryDate ? formatDate(matched.expiryDate) : 'Không có HSD'}). Tổng tồn lô này: ${formatQty(updatedQty)} ${item.unit}!`;
-      } else {
-        // NO MATCH: Auto-create a brand new batch!
-        let lotName = recordedBatchNumber;
-        if (!lotName) {
-          const nextNum = batches.length + 1;
-          lotName = `Lô ${String(nextNum).padStart(2, '0')}`;
-          let ctr = nextNum;
-          while (batches.some(b => b.batchNumber.trim().toLowerCase() === lotName.toLowerCase())) {
-            ctr++;
-            lotName = `Lô ${String(ctr).padStart(2, '0')}`;
-          }
-        }
-        const newBatchId = `batch-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`;
-        const newBatchObj: ItemBatch = {
-          id: newBatchId,
-          batchNumber: lotName,
-          quantity: quantity,
-          expiryDate: targetExpiry,
-          importDate: new Date().toISOString().split('T')[0],
-          note: newTrans.note ? `Nhập kho: ${newTrans.note}` : 'Nhập kho tự động'
-        };
-        batches.push(newBatchObj);
-        recordedBatchNumber = lotName;
-        recordedBatchExpiry = targetExpiry;
-        recordedBatchId = newBatchId;
-        successDetailMsg = `Đã tự động tạo mới "${lotName}" với ${formatQty(quantity)} ${item.unit} (HSD: ${targetExpiry ? formatDate(targetExpiry) : 'Không có HSD'})!`;
-      }
-    } else if (newTrans.type === 'OUT' || newTrans.type === 'TRANSFER') {
-      if (quantity > item.currentStock) {
-        toast.error(`Số lượng xuất (${quantity}) vượt quá tổng tồn kho hiện tại (${item.currentStock})!`);
-        return;
-      }
-
-      if (newTrans.batchId && newTrans.batchId !== 'AUTO_FEFO') {
-        const bIdx = batches.findIndex(b => b.id === newTrans.batchId || b.batchNumber === newTrans.batchNumber);
-        if (bIdx >= 0) {
-          if (batches[bIdx].quantity < quantity) {
-            toast.error(`Số lượng xuất (${quantity}) vượt quá tồn của lô ${batches[bIdx].batchNumber} (${batches[bIdx].quantity})!`);
-            return;
-          }
-          batches[bIdx] = {
-            ...batches[bIdx],
-            quantity: Number((batches[bIdx].quantity - quantity).toFixed(10))
+        if (existingIdx >= 0) {
+          // MATCH FOUND: Auto-merge into existing batch!
+          const matched = batches[existingIdx];
+          const updatedQty = Number((matched.quantity + quantity).toFixed(10));
+          batches[existingIdx] = {
+            ...matched,
+            quantity: updatedQty
           };
-          recordedBatchNumber = batches[bIdx].batchNumber;
-          recordedBatchExpiry = batches[bIdx].expiryDate;
+          recordedBatchNumber = matched.batchNumber;
+          recordedBatchExpiry = matched.expiryDate || '';
+          recordedBatchId = matched.id;
+          successDetailMsg = `Đã tự động cộng gộp ${formatQty(quantity)} ${item.unit} vào "${matched.batchNumber}" (HSD: ${matched.expiryDate ? formatDate(matched.expiryDate) : 'Không có HSD'}). Tổng tồn lô này: ${formatQty(updatedQty)} ${item.unit}!`;
         } else {
-          // Fallback auto FEFO
+          // NO MATCH: Auto-create a brand new batch!
+          let lotName = recordedBatchNumber;
+          if (!lotName) {
+            const nextNum = batches.length + 1;
+            lotName = `Lô ${String(nextNum).padStart(2, '0')}`;
+            let ctr = nextNum;
+            while (batches.some(b => b.batchNumber.trim().toLowerCase() === lotName.toLowerCase())) {
+              ctr++;
+              lotName = `Lô ${String(ctr).padStart(2, '0')}`;
+            }
+          }
+          const newBatchId = `batch-${Date.now()}-${Math.random().toString(36).substr(2, 4)}`;
+          const newBatchObj: ItemBatch = {
+            id: newBatchId,
+            batchNumber: lotName,
+            quantity: quantity,
+            expiryDate: targetExpiry,
+            importDate: effectiveDateStr,
+            note: newTrans.note ? `Nhập kho: ${newTrans.note}` : 'Nhập kho tự động'
+          };
+          batches.push(newBatchObj);
+          recordedBatchNumber = lotName;
+          recordedBatchExpiry = targetExpiry;
+          recordedBatchId = newBatchId;
+          successDetailMsg = `Đã tự động tạo mới "${lotName}" với ${formatQty(quantity)} ${item.unit} (HSD: ${targetExpiry ? formatDate(targetExpiry) : 'Không có HSD'})!`;
+        }
+      } else if (newTrans.type === 'OUT' || newTrans.type === 'TRANSFER') {
+        if (quantity > item.currentStock) {
+          toast.error(`Số lượng xuất (${quantity}) vượt quá tổng tồn kho hiện tại (${item.currentStock})!`);
+          return;
+        }
+
+        if (newTrans.batchId && newTrans.batchId !== 'AUTO_FEFO') {
+          const bIdx = batches.findIndex(b => b.id === newTrans.batchId || b.batchNumber === newTrans.batchNumber);
+          if (bIdx >= 0) {
+            if (batches[bIdx].quantity < quantity) {
+              toast.error(`Số lượng xuất (${quantity}) vượt quá tồn của lô ${batches[bIdx].batchNumber} (${batches[bIdx].quantity})!`);
+              return;
+            }
+            batches[bIdx] = {
+              ...batches[bIdx],
+              quantity: Number((batches[bIdx].quantity - quantity).toFixed(10))
+            };
+            recordedBatchNumber = batches[bIdx].batchNumber;
+            recordedBatchExpiry = batches[bIdx].expiryDate;
+          } else {
+            // Fallback auto FEFO
+            let rem = quantity;
+            const sorted = [...batches].sort((a, b) => (a.expiryDate || '9999').localeCompare(b.expiryDate || '9999'));
+            for (const sb of sorted) {
+              if (rem <= 0) break;
+              const orig = batches.find(o => o.id === sb.id);
+              if (!orig || orig.quantity <= 0) continue;
+              const dec = Math.min(orig.quantity, rem);
+              orig.quantity = Number((orig.quantity - dec).toFixed(10));
+              rem = Number((rem - dec).toFixed(10));
+            }
+            recordedBatchNumber = 'FEFO';
+          }
+        } else {
+          // AUTO_FEFO deduction
           let rem = quantity;
-          const sorted = [...batches].sort((a, b) => (a.expiryDate || '9999').localeCompare(b.expiryDate || '9999'));
+          const sorted = [...batches].sort((a, b) => (a.expiryDate || '9999-99-99').localeCompare(b.expiryDate || '9999-99-99'));
+          const deductedLots: string[] = [];
           for (const sb of sorted) {
             if (rem <= 0) break;
             const orig = batches.find(o => o.id === sb.id);
@@ -4919,24 +5066,21 @@ function Transactions({ transactions, items, departments, categories, globalSear
             const dec = Math.min(orig.quantity, rem);
             orig.quantity = Number((orig.quantity - dec).toFixed(10));
             rem = Number((rem - dec).toFixed(10));
+            deductedLots.push(orig.batchNumber);
           }
-          recordedBatchNumber = 'FEFO';
+          recordedBatchNumber = deductedLots.join(', ');
         }
+      }
+    } else {
+      const [yy, mm] = effectiveDateStr.split('-');
+      if (newTrans.type === 'IN') {
+        successDetailMsg = `Đã ghi nhận nhập ${formatQty(quantity)} ${item.unit} ngày ${formatDate(effectiveDateStr)}. Tồn cuối tháng ${mm}/${yy} giữ nguyên và lượng tiêu hao đã cộng thêm +${formatQty(quantity)}!`;
       } else {
-        // AUTO_FEFO deduction
-        let rem = quantity;
-        const sorted = [...batches].sort((a, b) => (a.expiryDate || '9999-99-99').localeCompare(b.expiryDate || '9999-99-99'));
-        const deductedLots: string[] = [];
-        for (const sb of sorted) {
-          if (rem <= 0) break;
-          const orig = batches.find(o => o.id === sb.id);
-          if (!orig || orig.quantity <= 0) continue;
-          const dec = Math.min(orig.quantity, rem);
-          orig.quantity = Number((orig.quantity - dec).toFixed(10));
-          rem = Number((rem - dec).toFixed(10));
-          deductedLots.push(orig.batchNumber);
-        }
-        recordedBatchNumber = deductedLots.join(', ');
+        successDetailMsg = `Đã ghi nhận ${newTrans.type === 'OUT' ? 'xuất' : 'chuyển'} ${formatQty(quantity)} ${item.unit} ngày ${formatDate(effectiveDateStr)}. Tồn cuối tháng ${mm}/${yy} giữ nguyên!`;
+      }
+      if (newTrans.batchId === 'AUTO_FEFO') {
+        recordedBatchId = '';
+        recordedBatchNumber = '';
       }
     }
 
@@ -4949,26 +5093,42 @@ function Transactions({ transactions, items, departments, categories, globalSear
         quantity,
         fromDeptId: newTrans.fromDeptId || '',
         toDeptId: newTrans.toDeptId || '',
-        batchId: newTrans.batchId || '',
+        batchId: recordedBatchId,
         batchNumber: recordedBatchNumber,
         batchExpiry: recordedBatchExpiry,
         note: newTrans.note || '',
+        transactionDate: effectiveDateStr,
+        adjustClosingStock: effectiveAdjustClosingStock,
         timestamp: serverTimestamp()
       });
 
-      await updateDoc(doc(db, "items", item.id), {
-        batches,
-        currentStock: newStock,
-        expiryDate: newExpiryDate
-      });
+      if (effectiveAdjustClosingStock) {
+        await updateDoc(doc(db, "items", item.id), {
+          batches,
+          currentStock: newStock,
+          expiryDate: newExpiryDate
+        });
+      }
 
       if (successDetailMsg) {
         toast.success(successDetailMsg);
       } else {
-        toast.success(`Đã ghi nhận giao dịch ${newTrans.type === 'IN' ? 'Nhập' : newTrans.type === 'OUT' ? 'Xuất' : 'Chuyển'} thành công!`);
+        toast.success(`Đã ghi nhận giao dịch ${newTrans.type === 'IN' ? 'Nhập' : newTrans.type === 'OUT' ? 'Xuất' : 'Chuyển'} ngày ${formatDate(effectiveDateStr)} thành công!`);
       }
       setShowAdd(false);
-      setNewTrans({ itemId: '', type: newTrans.type, quantity: '0', fromDeptId: '', toDeptId: '', batchId: '', batchNumber: '', batchExpiry: '', note: '' });
+      setNewTrans({
+        itemId: '',
+        type: newTrans.type,
+        quantity: '0',
+        fromDeptId: '',
+        toDeptId: '',
+        batchId: '',
+        batchNumber: '',
+        batchExpiry: '',
+        transactionDate: getLocalFormattedDate(new Date()),
+        adjustClosingStock: true,
+        note: ''
+      });
       setItemSearchTerm('');
     } catch (err) {
       toast.error('Lỗi khi ghi nhận giao dịch');
@@ -4986,7 +5146,7 @@ function Transactions({ transactions, items, departments, categories, globalSear
 
     try {
       const item = items.find(i => i.id === transactionToDelete.itemId);
-      if (item) {
+      if (item && transactionToDelete.adjustClosingStock !== false) {
         let batches = [...getItemBatches(item)];
         const qty = Number(transactionToDelete.quantity) || 0;
 
@@ -5036,9 +5196,12 @@ function Transactions({ transactions, items, departments, categories, globalSear
       const item = items.find(i => i.id === t.itemId);
       const fromDept = departments.find(d => d.id === t.fromDeptId);
       const toDept = departments.find(d => d.id === t.toDeptId);
-      const dateStr = t.timestamp?.toDate ? t.timestamp.toDate().toLocaleString('vi-VN') : '';
+      const dateStr = formatTransactionDisplayDate(t);
       const unitPrice = t.unitPrice || item?.price || 0;
       const qty = t.quantity || 0;
+      const noteText = t.adjustClosingStock === false
+        ? `[Không chỉnh tồn cuối tháng] ${t.note || ''}`.trim()
+        : (t.note || '');
       return {
         'MaPhieu': t.code || `GD-${String(idx + 1).padStart(4, '0')}`,
         'NgayThucHien': dateStr,
@@ -5053,7 +5216,7 @@ function Transactions({ transactions, items, departments, categories, globalSear
         'SoLo': t.batchNumber || '',
         'HanDung': t.batchExpiry || '',
         'NguoiThucHien': t.performer || '',
-        'LyDo_GhiChu': t.note || ''
+        'LyDo_GhiChu': noteText
       };
     });
 
@@ -5075,89 +5238,197 @@ function Transactions({ transactions, items, departments, categories, globalSear
   }, [filteredTransactions]);
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-        <h2 className={`text-xl font-bold flex items-center gap-2 ${darkMode ? 'text-white' : 'text-slate-900'}`}>
-          <CalendarRange className="w-6 h-6 text-purple-500" />
-          Dự trù & Kế hoạch vật tư
+    <div className="space-y-4 sm:space-y-6 w-full max-w-full min-w-0">
+      {/* Header Row: Title & Action Buttons */}
+      <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3 sm:gap-4">
+        <h2 className={`text-lg sm:text-xl font-bold flex items-center gap-2.5 min-w-0 ${darkMode ? 'text-white' : 'text-slate-900'}`}>
+          <ArrowLeftRight className="w-5 h-5 sm:w-6 sm:h-6 text-blue-600 dark:text-blue-400 shrink-0" />
+          <span className="leading-snug">Lịch sử giao dịch Nhập/Xuất vật tư</span>
         </h2>
-        <div className={`p-4 rounded-xl border shadow-sm flex flex-wrap items-center gap-4 ${darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
-          <div className="flex items-center gap-2">
-            <Calendar className={`w-4 h-4 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`} />
-            <span className={`text-xs font-bold uppercase ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Từ ngày:</span>
-            <input 
-              type="date" 
-              value={startDate}
-              onChange={(e) => setStartDate(e.target.value)}
-              className={`px-3 py-1.5 border rounded-lg text-xs focus:ring-2 focus:ring-blue-500 ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
-            />
-          </div>
-          <div className="flex items-center gap-2">
-            <span className={`text-xs font-bold uppercase ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Đến ngày:</span>
-            <input 
-              type="date" 
-              value={endDate}
-              onChange={(e) => setEndDate(e.target.value)}
-              className={`px-3 py-1.5 border rounded-lg text-xs focus:ring-2 focus:ring-blue-500 ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
-            />
-          </div>
-          <div className="flex items-center gap-2">
-            <span className={`text-xs font-bold uppercase ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Phòng:</span>
-            <select 
-              value={filterDeptId}
-              onChange={(e) => setFilterDeptId(e.target.value)}
-              className={`px-3 py-1.5 border rounded-lg text-xs focus:ring-2 focus:ring-blue-500 ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-white border-slate-200 text-slate-900'}`}
-            >
-              <option value="">Tất cả</option>
-              {departments.filter(d => d.name !== 'Tất cả' && d.name !== 'Tất cả phòng').map(d => (
-                <option key={d.id} value={d.id}>{d.name}</option>
-              ))}
-            </select>
-          </div>
-          {(startDate || endDate || filterDeptId) && (
-            <button 
-              onClick={() => { setStartDate(''); setEndDate(''); setFilterDeptId(''); }}
-              className={`text-xs font-medium px-2 py-1 rounded hover:bg-slate-100 ${darkMode ? 'text-slate-400 hover:bg-slate-700' : 'text-slate-500'}`}
-            >
-              Xóa lọc
-            </button>
-          )}
-        </div>
-        <div className="flex items-center gap-2 w-full sm:w-auto">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto shrink-0">
           {onOpenScanner && (
             <button
               type="button"
               onClick={onOpenScanner}
-              className="md:hidden px-3 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-bold flex items-center gap-1.5 transition-colors shadow-lg shadow-indigo-500/20 active:scale-95 cursor-pointer"
+              className="md:hidden h-11 sm:h-auto justify-center px-3 sm:py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-bold flex items-center gap-1.5 transition-colors shadow-md shadow-indigo-500/20 active:scale-95 cursor-pointer whitespace-nowrap"
               title="Quét mã vạch nhập/xuất/chuyển nhanh"
             >
-              <ScanLine className="w-4 h-4" /> Quét mã
+              <ScanLine className="w-4 h-4 shrink-0" /> Quét mã
             </button>
           )}
           <button 
             onClick={handleExportTransExcel}
-            className={`hidden sm:flex px-4 py-2 border rounded-xl text-sm font-medium items-center gap-2 transition-colors cursor-pointer ${
+            className={`hidden sm:flex px-4 py-2 border rounded-xl text-sm font-medium items-center gap-2 transition-colors cursor-pointer whitespace-nowrap ${
               darkMode ? 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
             }`}
             title="Xuất theo cấu trúc Google Sheets LichSu_XuatNhap"
           >
-            <Download className="w-4 h-4" /> Xuất Sheet
+            <Download className="w-4 h-4 shrink-0" /> Xuất Sheet
           </button>
           <button 
             onClick={() => {
               setNewTrans(prev => ({ ...prev, type: 'IN' }));
               setShowAdd(true);
             }}
-            className="flex-1 sm:flex-none justify-center px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-medium flex items-center gap-1.5 transition-colors shadow-lg shadow-emerald-500/20 active:scale-95 cursor-pointer"
+            className={`h-11 sm:h-auto justify-center px-3.5 sm:py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-sm font-semibold sm:font-medium flex items-center gap-1.5 transition-colors shadow-md shadow-emerald-500/20 active:scale-95 cursor-pointer whitespace-nowrap ${
+              onOpenScanner ? '' : 'col-span-2 sm:col-span-1'
+            }`}
           >
-            <Plus className="w-4 h-4" /> Nhập kho
+            <Plus className="w-4 h-4 shrink-0" /> Nhập kho
           </button>
           <button 
             onClick={() => setShowAdd(true)}
-            className="flex-1 sm:flex-none justify-center px-4 py-2 bg-blue-600 text-white rounded-xl text-sm font-medium flex items-center gap-2 hover:bg-blue-700 transition-colors shadow-lg shadow-blue-500/20 active:scale-95 cursor-pointer"
+            className="col-span-2 sm:col-span-1 w-full sm:w-auto h-11 sm:h-auto justify-center px-4 sm:py-2 bg-blue-600 text-white rounded-xl text-sm font-bold sm:font-medium flex items-center gap-2 hover:bg-blue-700 transition-colors shadow-lg shadow-blue-500/20 active:scale-95 cursor-pointer whitespace-nowrap"
           >
-            <Plus className="w-4 h-4" /> Tạo giao dịch
+            <Plus className="w-4 h-4 shrink-0" /> Tạo giao dịch
           </button>
+        </div>
+      </div>
+
+      {/* Filter Bar */}
+      <div className={`p-3.5 sm:p-4 rounded-2xl border shadow-sm space-y-3.5 sm:space-y-3 w-full max-w-full min-w-0 ${darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
+        <div className="flex flex-col lg:flex-row lg:flex-wrap lg:items-center gap-3.5 lg:gap-3 min-w-0">
+          {/* Quick Month Selector */}
+          <div className="flex flex-col lg:flex-row lg:items-center gap-1.5 lg:gap-2 w-full lg:w-auto min-w-0">
+            <div className="flex items-center gap-1.5 shrink-0">
+              <Calendar className={`w-4 h-4 shrink-0 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`} />
+              <span className={`text-[11px] sm:text-xs font-bold uppercase tracking-wide whitespace-nowrap ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Chọn tháng</span>
+            </div>
+            <div className="flex items-center gap-2 lg:gap-1.5 w-full lg:w-auto min-w-0">
+              <button
+                type="button"
+                onClick={() => shiftSelectedMonth(-1)}
+                title="Chuyển về tháng trước"
+                aria-label="Tháng trước"
+                className={`w-10 h-10 lg:w-8 lg:h-8 shrink-0 rounded-xl lg:rounded-lg border transition-colors cursor-pointer flex items-center justify-center active:scale-95 ${
+                  darkMode ? 'bg-slate-700/70 border-slate-600 text-slate-200 hover:bg-slate-700' : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+              <input
+                type="month"
+                value={selectedMonth}
+                onChange={(e) => applyMonthFilter(e.target.value)}
+                className={`flex-1 min-w-0 lg:flex-none h-10 lg:h-8 px-2.5 sm:px-3 border rounded-xl lg:rounded-lg text-[13px] lg:text-xs font-semibold lg:font-medium focus:ring-2 focus:ring-blue-500 outline-none ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
+              />
+              <button
+                type="button"
+                onClick={() => shiftSelectedMonth(1)}
+                title="Chuyển sang tháng sau"
+                aria-label="Tháng sau"
+                className={`w-10 h-10 lg:w-8 lg:h-8 shrink-0 rounded-xl lg:rounded-lg border transition-colors cursor-pointer flex items-center justify-center active:scale-95 ${
+                  darkMode ? 'bg-slate-700/70 border-slate-600 text-slate-200 hover:bg-slate-700' : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <ChevronRight className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+
+          <div className={`hidden lg:block h-5 w-px ${darkMode ? 'bg-slate-700' : 'bg-slate-200'}`} />
+
+          {/* Custom Date Range */}
+          <div className="grid grid-cols-1 min-[360px]:grid-cols-2 gap-2.5 w-full lg:flex lg:flex-row lg:items-center lg:w-auto lg:gap-2 min-w-0">
+            <div className="flex flex-col lg:flex-row lg:items-center gap-1 lg:gap-2 min-w-0">
+              <span className={`text-[11px] sm:text-xs font-bold uppercase tracking-wide whitespace-nowrap ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Từ ngày:</span>
+              <input 
+                type="date" 
+                value={startDate}
+                onChange={(e) => {
+                  setStartDate(e.target.value);
+                  setSelectedMonth('');
+                }}
+                className={`w-full lg:w-auto h-10 lg:h-8 px-2.5 sm:px-3 border rounded-xl lg:rounded-lg text-[13px] lg:text-xs font-medium lg:font-normal focus:ring-2 focus:ring-blue-500 outline-none min-w-0 ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
+              />
+            </div>
+            <div className="flex flex-col lg:flex-row lg:items-center gap-1 lg:gap-2 min-w-0">
+              <span className={`text-[11px] sm:text-xs font-bold uppercase tracking-wide whitespace-nowrap ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Đến ngày:</span>
+              <input 
+                type="date" 
+                value={endDate}
+                onChange={(e) => {
+                  setEndDate(e.target.value);
+                  setSelectedMonth('');
+                }}
+                className={`w-full lg:w-auto h-10 lg:h-8 px-2.5 sm:px-3 border rounded-xl lg:rounded-lg text-[13px] lg:text-xs font-medium lg:font-normal focus:ring-2 focus:ring-blue-500 outline-none min-w-0 ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Second row: Transaction Type filter buttons + Department + Clear */}
+        <div className={`pt-3.5 sm:pt-3 border-t flex flex-col lg:flex-row lg:flex-wrap lg:items-center lg:justify-between gap-3.5 lg:gap-3 min-w-0 ${darkMode ? 'border-slate-700/70' : 'border-slate-100'}`}>
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full lg:w-auto min-w-0">
+            <span className={`text-[11px] sm:text-xs font-bold uppercase tracking-wide whitespace-nowrap shrink-0 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Loại biến động:</span>
+            <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 sm:gap-1.5 w-full sm:w-auto">
+              {([
+                { key: 'ALL', label: 'Tất cả', activeClass: 'bg-blue-600 text-white border-blue-600 shadow-sm' },
+                { key: 'IN', label: 'Nhập', activeClass: 'bg-emerald-600 text-white border-emerald-600 shadow-sm' },
+                { key: 'OUT', label: 'Xuất', activeClass: 'bg-rose-600 text-white border-rose-600 shadow-sm' },
+                { key: 'TRANSFER', label: 'Chuyển', activeClass: 'bg-indigo-600 text-white border-indigo-600 shadow-sm' }
+              ] as const).map(opt => {
+                const isActive = filterType === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => setFilterType(opt.key)}
+                    className={`h-9 sm:h-auto sm:py-1.5 px-3 rounded-xl sm:rounded-lg text-xs font-bold border transition-all cursor-pointer flex items-center justify-between sm:justify-center gap-1.5 whitespace-nowrap min-w-0 active:scale-95 ${
+                      isActive
+                        ? opt.activeClass
+                        : (darkMode ? 'bg-slate-700/60 border-slate-600 text-slate-300 hover:bg-slate-700' : 'bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100')
+                    }`}
+                  >
+                    <span className="truncate">{opt.label}</span>
+                    <span className={`shrink-0 px-1.5 py-0.5 rounded-md text-[11px] font-bold leading-none tabular-nums ${
+                      isActive
+                        ? 'bg-white/25 text-white'
+                        : (darkMode ? 'bg-slate-600/80 text-slate-200' : 'bg-slate-200/80 text-slate-600')
+                    }`}>
+                      {typeCounts[opt.key]}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-3 w-full lg:w-auto min-w-0">
+            <span className={`sm:hidden text-[11px] font-bold uppercase tracking-wide whitespace-nowrap ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Phòng:</span>
+            <div className="flex items-center gap-2 w-full sm:w-auto min-w-0">
+              <div className="flex items-center gap-2 flex-1 sm:flex-none min-w-0">
+                <span className={`hidden sm:inline text-xs font-bold uppercase whitespace-nowrap shrink-0 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Phòng:</span>
+                <select 
+                  value={filterDeptId}
+                  onChange={(e) => setFilterDeptId(e.target.value)}
+                  className={`flex-1 sm:flex-none min-w-0 w-full sm:w-auto h-10 sm:h-8 px-3 border rounded-xl sm:rounded-lg text-[13px] sm:text-xs font-medium sm:font-normal focus:ring-2 focus:ring-blue-500 outline-none truncate ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-white border-slate-200 text-slate-900'}`}
+                >
+                  <option value="">Tất cả phòng</option>
+                  {departments.filter(d => d.name !== 'Tất cả' && d.name !== 'Tất cả phòng').map(d => (
+                    <option key={d.id} value={d.id}>{d.name}</option>
+                  ))}
+                </select>
+              </div>
+              {(startDate || endDate || selectedMonth || filterDeptId || filterType !== 'ALL') && (
+                <button 
+                  type="button"
+                  onClick={() => {
+                    setStartDate('');
+                    setEndDate('');
+                    setSelectedMonth('');
+                    setFilterDeptId('');
+                    setFilterType('ALL');
+                  }}
+                  className={`shrink-0 h-10 sm:h-8 px-3.5 sm:px-2.5 text-xs font-semibold rounded-xl sm:rounded-lg border transition-colors cursor-pointer whitespace-nowrap active:scale-95 ${
+                    darkMode ? 'border-slate-600 text-slate-300 hover:bg-slate-700' : 'border-slate-200 text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Xóa lọc
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       </div>
 
@@ -5228,9 +5499,12 @@ function Transactions({ transactions, items, departments, categories, globalSear
               >
                 {/* Header: Date + Type badge + Action */}
                 <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-700/60">
-                  <div className="flex items-center gap-2">
-                    <span className={`text-xs font-mono font-medium ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
-                      {formatTimestamp(t.timestamp)}
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span
+                      className={`text-xs font-mono font-medium ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}
+                      title={t.transactionDate ? `Ghi sổ: ${formatTimestamp(t.timestamp)}` : undefined}
+                    >
+                      {formatTransactionDisplayDate(t)}
                     </span>
                     <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
                       t.type === 'IN' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' : 
@@ -5239,6 +5513,14 @@ function Transactions({ transactions, items, departments, categories, globalSear
                     }`}>
                       {t.type === 'IN' ? 'Nhập kho' : t.type === 'OUT' ? 'Xuất kho' : 'Chuyển'}
                     </span>
+                    {t.adjustClosingStock === false && (
+                      <span
+                        className="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                        title={t.type === 'IN' ? 'Không cộng vào tồn cuối tháng; đã cộng vào tiêu hao tháng' : 'Không trừ vào tồn cuối tháng'}
+                      >
+                        Không chỉnh tồn
+                      </span>
+                    )}
                   </div>
                   <button 
                     onClick={() => confirmDelete(t)}
@@ -5312,7 +5594,7 @@ function Transactions({ transactions, items, departments, categories, globalSear
       </div>
 
       {/* Desktop Table View (>= md) */}
-      <div className={`hidden md:block rounded-2xl border shadow-sm overflow-hidden ${darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
+      <div className={`hidden md:block rounded-2xl border shadow-sm overflow-x-auto ${darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'}`}>
         <table className="w-full text-left border-collapse">
           <thead>
             <tr className={`border-b ${darkMode ? 'bg-slate-800/50 border-slate-700' : 'bg-slate-50 border-slate-200'}`}>
@@ -5332,7 +5614,14 @@ function Transactions({ transactions, items, departments, categories, globalSear
               return (
                 <tr key={t.id} className={`transition-colors ${darkMode ? 'hover:bg-slate-700/50' : 'hover:bg-slate-50'}`}>
                   <td className={`px-6 py-4 text-sm ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
-                    {formatTimestamp(t.timestamp)}
+                    <div className="font-medium" title={t.transactionDate ? `Ghi sổ: ${formatTimestamp(t.timestamp)}` : undefined}>
+                      {formatTransactionDisplayDate(t)}
+                    </div>
+                    {t.transactionDate && (
+                      <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                        Ghi sổ: {formatTimestamp(t.timestamp).split(' ')[0]}
+                      </div>
+                    )}
                   </td>
                   <td className={`px-6 py-4 font-medium ${darkMode ? 'text-white' : 'text-slate-900'}`}>
                     <div>
@@ -5347,12 +5636,22 @@ function Transactions({ transactions, items, departments, categories, globalSear
                     </div>
                   </td>
                   <td className="px-6 py-4">
-                    <span className={`px-2 py-1 rounded-full text-[10px] font-bold uppercase ${
-                      t.type === 'IN' ? 'bg-emerald-100 text-emerald-600' : 
-                      t.type === 'OUT' ? 'bg-red-100 text-red-600' : 'bg-blue-100 text-blue-600'
-                    }`}>
-                      {t.type === 'IN' ? 'Nhập' : t.type === 'OUT' ? 'Xuất' : 'Chuyển'}
-                    </span>
+                    <div className="flex flex-col items-start gap-1">
+                      <span className={`px-2 py-1 rounded-full text-[10px] font-bold uppercase ${
+                        t.type === 'IN' ? 'bg-emerald-100 text-emerald-600' : 
+                        t.type === 'OUT' ? 'bg-red-100 text-red-600' : 'bg-blue-100 text-blue-600'
+                      }`}>
+                        {t.type === 'IN' ? 'Nhập' : t.type === 'OUT' ? 'Xuất' : 'Chuyển'}
+                      </span>
+                      {t.adjustClosingStock === false && (
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                          title={t.type === 'IN' ? 'Không cộng vào tồn cuối tháng; đã cộng vào tiêu hao tháng' : 'Không trừ vào tồn cuối tháng'}
+                        >
+                          Không chỉnh tồn
+                        </span>
+                      )}
+                    </div>
                   </td>
                   <td className={`px-6 py-4 font-bold ${darkMode ? 'text-white' : 'text-slate-900'}`}>{formatQty(t.quantity)}</td>
                   <td className={`px-6 py-4 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>{(t.quantity * (item?.price || 0)).toLocaleString('vi-VN')} đ</td>
@@ -5402,6 +5701,102 @@ function Transactions({ transactions, items, departments, categories, globalSear
                   ))}
                 </div>
               </div>
+              <div>
+                <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>
+                  Ngày {newTrans.type === 'IN' ? 'nhập' : newTrans.type === 'OUT' ? 'xuất' : 'chuyển'} vật tư
+                </label>
+                <input
+                  required
+                  type="date"
+                  className={`w-full px-4 py-2 border rounded-lg focus:ring-2 focus:ring-blue-500 outline-none ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-white border-slate-200 text-slate-900'}`}
+                  value={newTrans.transactionDate}
+                  onChange={e => {
+                    const nextDate = e.target.value;
+                    const pastMonth = isPastCalendarMonth(nextDate);
+                    setNewTrans(prev => ({
+                      ...prev,
+                      transactionDate: nextDate,
+                      adjustClosingStock: pastMonth ? prev.adjustClosingStock : true
+                    }));
+                  }}
+                />
+                {newTrans.transactionDate && !isPastCalendarMonth(newTrans.transactionDate) ? (() => {
+                  const [yy, mm] = newTrans.transactionDate.split('-');
+                  return (
+                    <p className={`text-[11px] mt-1 ${darkMode ? 'text-blue-300' : 'text-blue-600'}`}>
+                      Tháng {mm}/{yy} chưa kết thúc — hệ thống tự động khớp ngày {formatDate(newTrans.transactionDate)} vào lịch sử xuất nhập tồn và cập nhật tồn kho (không cần tích chọn điều chỉnh tồn cuối tháng).
+                    </p>
+                  );
+                })() : (
+                  <p className={`text-[11px] mt-1 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+                    Giao dịch sẽ tự động khớp vào lịch sử xuất nhập tồn và báo cáo theo ngày này.
+                  </p>
+                )}
+              </div>
+              {isPastCalendarMonth(newTrans.transactionDate) && (() => {
+                const selectedItem = items.find(i => i.id === newTrans.itemId);
+                const parsedQty = Number(parseFloat(newTrans.quantity).toFixed(10)) || 0;
+                const currentStock = Number(selectedItem?.currentStock ?? 0);
+                const [yy, mm] = newTrans.transactionDate.split('-');
+                const monthLabel = `${mm}/${yy}`;
+                const nextStockIfAdjusted = newTrans.type === 'IN'
+                  ? Number((currentStock + parsedQty).toFixed(10))
+                  : Math.max(0, Number((currentStock - parsedQty).toFixed(10)));
+
+                return (
+                  <div className={`p-3.5 rounded-xl border space-y-2 ${
+                    newTrans.adjustClosingStock
+                      ? (darkMode ? 'bg-blue-950/40 border-blue-800' : 'bg-blue-50/80 border-blue-200')
+                      : (darkMode ? 'bg-amber-950/40 border-amber-800' : 'bg-amber-50 border-amber-200')
+                  }`}>
+                    <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0 cursor-pointer"
+                        checked={newTrans.adjustClosingStock}
+                        onChange={e => setNewTrans({ ...newTrans, adjustClosingStock: e.target.checked })}
+                      />
+                      <div className="flex-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className={`text-xs font-bold ${darkMode ? 'text-white' : 'text-slate-900'}`}>
+                            Điều chỉnh lượng tồn cuối tháng
+                          </span>
+                          <span className={`text-[10px] px-1.5 py-0.5 rounded font-semibold ${
+                            darkMode ? 'bg-amber-900/70 text-amber-200' : 'bg-amber-100 text-amber-800'
+                          }`}>
+                            Tháng {monthLabel} đã kết thúc
+                          </span>
+                        </div>
+                        <p className={`text-[11px] mt-1 leading-relaxed ${darkMode ? 'text-slate-300' : 'text-slate-600'}`}>
+                          {newTrans.adjustClosingStock ? (
+                            newTrans.type === 'IN' ? (
+                              <>
+                                Có tích chọn: Lượng tồn cuối tháng {monthLabel} và tồn hiện tại sẽ <strong className="text-emerald-600 dark:text-emerald-400">cộng thêm {formatQty(parsedQty)}</strong>
+                                {selectedItem ? ` (từ ${formatQty(currentStock)} → ${formatQty(nextStockIfAdjusted)} ${selectedItem.unit})` : ''}.
+                              </>
+                            ) : (
+                              <>
+                                Có tích chọn: Lượng tồn cuối tháng {monthLabel} và tồn hiện tại sẽ <strong className="text-rose-600 dark:text-rose-400">trừ đi {formatQty(parsedQty)}</strong>
+                                {selectedItem ? ` (từ ${formatQty(currentStock)} → ${formatQty(nextStockIfAdjusted)} ${selectedItem.unit})` : ''}.
+                              </>
+                            )
+                          ) : (
+                            newTrans.type === 'IN' ? (
+                              <>
+                                Không tích chọn: Lượng tồn cuối tháng {monthLabel} <strong className="text-amber-700 dark:text-amber-300">giữ nguyên{selectedItem ? ` (${formatQty(currentStock)} ${selectedItem.unit})` : ''}</strong>, và lượng <strong>tiêu hao trong tháng {monthLabel} sẽ cộng thêm +{formatQty(parsedQty)}</strong>.
+                              </>
+                            ) : (
+                              <>
+                                Không tích chọn: Lượng tồn cuối tháng {monthLabel} <strong className="text-amber-700 dark:text-amber-300">giữ nguyên{selectedItem ? ` (${formatQty(currentStock)} ${selectedItem.unit})` : ''}</strong>, vẫn ghi nhận số lượng {newTrans.type === 'OUT' ? 'xuất' : 'chuyển'} <strong>{formatQty(parsedQty)}</strong> trong tháng {monthLabel}.
+                              </>
+                            )
+                          )}
+                        </p>
+                      </div>
+                    </label>
+                  </div>
+                );
+              })()}
               <div className="relative">
                 <label className={`block text-sm font-medium mb-1 ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>Vật tư</label>
                 <input 
@@ -5498,7 +5893,12 @@ function Transactions({ transactions, items, departments, categories, globalSear
                     </div>
 
                     {/* Real-time merge / create lot status badge */}
-                    {selectedItem && (
+                    {isPastCalendarMonth(newTrans.transactionDate) && !newTrans.adjustClosingStock && (
+                      <div className="p-2.5 rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-700 text-[11px] text-amber-800 dark:text-amber-200">
+                        Do không tích chọn điều chỉnh tồn cuối tháng, số lượng các lô hiện có sẽ được <strong>giữ nguyên</strong>.
+                      </div>
+                    )}
+                    {selectedItem && (!isPastCalendarMonth(newTrans.transactionDate) || newTrans.adjustClosingStock) && (
                       <div className="pt-1 space-y-2">
                         {matchedBatch ? (
                           <div className="p-2.5 rounded-lg border border-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 dark:border-emerald-700 text-xs text-emerald-900 dark:text-emerald-200 flex items-start gap-2">
@@ -5649,7 +6049,14 @@ function Transactions({ transactions, items, departments, categories, globalSear
               <Trash2 className="w-8 h-8" />
             </div>
             <h3 className={`text-xl font-bold mb-2 ${darkMode ? 'text-white' : 'text-slate-900'}`}>Xác nhận xóa</h3>
-            <p className={`mb-8 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>Bạn có chắc chắn muốn xóa giao dịch này không? Hành động này không thể hoàn tác.</p>
+            <p className={`mb-8 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+              Bạn có chắc chắn muốn xóa giao dịch này không? Hành động này không thể hoàn tác.
+              {transactionToDelete?.adjustClosingStock === false && (
+                <span className="block mt-2 text-xs text-amber-600 dark:text-amber-400 font-medium">
+                  Giao dịch này không điều chỉnh tồn kho thực tế nên xóa sẽ chỉ loại bỏ khỏi lịch sử và báo cáo.
+                </span>
+              )}
+            </p>
             <div className="flex gap-3">
               <button 
                 onClick={() => {
@@ -6636,6 +7043,20 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
   });
   const [isCalculating, setIsCalculating] = useState(false);
   const [filterOnlyNeeded, setFilterOnlyNeeded] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [hiddenItemIds, setHiddenItemIds] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem('inventoryPlanning_hiddenItemIds');
+      if (!saved) return [];
+      const parsed = JSON.parse(saved);
+      return Array.isArray(parsed) ? parsed.filter((id: unknown) => typeof id === 'string') : [];
+    } catch {
+      return [];
+    }
+  });
+  const [showHiddenModal, setShowHiddenModal] = useState(false);
+  const [hiddenSearchTerm, setHiddenSearchTerm] = useState('');
+  const [selectedHiddenToRestore, setSelectedHiddenToRestore] = useState<string[]>([]);
 
   useEffect(() => {
     try {
@@ -6676,6 +7097,14 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
       // Ignore localStorage errors
     }
   }, [customPastStartDate]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('inventoryPlanning_hiddenItemIds', JSON.stringify(hiddenItemIds));
+    } catch (e) {
+      // Ignore localStorage errors
+    }
+  }, [hiddenItemIds]);
 
   const uniqueCategories = useMemo(() => {
     const map = new Map<string, Category>();
@@ -6770,10 +7199,8 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
 
       items.forEach(item => {
         const itemTrans = transactions.filter(t => {
-          if (!t.itemId || t.itemId !== item.id || t.type !== 'OUT') return false;
-          const ts = t.timestamp?.toDate ? t.timestamp.toDate().getTime() : 
-                     (t.timestamp?.seconds ? t.timestamp.seconds * 1000 : 
-                     (t.timestamp ? new Date(t.timestamp).getTime() : 0));
+          if (!t.itemId || t.itemId !== item.id || !isTransactionConsumption(t)) return false;
+          const ts = getTransactionEffectiveMs(t);
           return ts >= pastStartDateObj.getTime() && ts <= planningDateTime.getTime();
         });
         
@@ -6857,8 +7284,24 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [planningDate, forecastUntilDate, usageMode, customPastStartDate, safetyBufferType, safetyBufferValue, includeMinStock, items.length]);
 
+  const hiddenIdSet = useMemo(() => new Set(hiddenItemIds), [hiddenItemIds]);
+
+  const hiddenItemsList = useMemo(() => {
+    return items.filter(item => hiddenIdSet.has(item.id));
+  }, [items, hiddenIdSet]);
+
+  const filteredHiddenModalItems = useMemo(() => {
+    if (!hiddenSearchTerm.trim()) return hiddenItemsList;
+    return hiddenItemsList.filter(item =>
+      matchesSearchQuery(item.name, hiddenSearchTerm) ||
+      matchesSearchQuery(item.code, hiddenSearchTerm) ||
+      matchesSearchQuery(item.specification, hiddenSearchTerm)
+    );
+  }, [hiddenItemsList, hiddenSearchTerm]);
+
   const filteredItems = useMemo(() => {
     return items.filter(item => {
+      if (hiddenIdSet.has(item.id)) return false;
       const matchesSearch = (
         matchesSearchQuery(item.name, searchTerm) ||
         matchesSearchQuery(item.code, searchTerm) ||
@@ -6872,15 +7315,18 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
       const matchesNeeded = filterOnlyNeeded ? (res && res.needed > 0) : true;
       return matchesSearch && matchesCategory && matchesNeeded;
     });
-  }, [items, searchTerm, globalSearch, filterCategory, categoryIdMap, filterOnlyNeeded, results]);
+  }, [items, hiddenIdSet, searchTerm, globalSearch, filterCategory, categoryIdMap, filterOnlyNeeded, results]);
 
   const summaryStats = useMemo(() => {
     let itemsNeededCount = 0;
     let itemsAdequateCount = 0;
     let totalNeededQuantity = 0;
     let totalEstimatedCost = 0;
+    let activeTotalItems = 0;
 
     items.forEach(item => {
+      if (hiddenIdSet.has(item.id)) return;
+      activeTotalItems++;
       const res = results[item.id];
       if (!res) return;
       if (res.needed > 0) {
@@ -6897,9 +7343,81 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
       itemsAdequateCount,
       totalNeededQuantity,
       totalEstimatedCost,
-      totalItems: items.length
+      totalItems: activeTotalItems
     };
-  }, [results, items]);
+  }, [results, items, hiddenIdSet]);
+
+  const selectedVisibleCount = useMemo(() => {
+    const visibleSet = new Set(filteredItems.map(i => i.id));
+    return selectedIds.filter(id => visibleSet.has(id)).length;
+  }, [filteredItems, selectedIds]);
+
+  const allFilteredSelected = filteredItems.length > 0 && selectedVisibleCount === filteredItems.length;
+
+  const toggleSelectItem = (itemId: string) => {
+    setSelectedIds(prev =>
+      prev.includes(itemId) ? prev.filter(id => id !== itemId) : [...prev, itemId]
+    );
+  };
+
+  const toggleSelectAllFiltered = () => {
+    const visibleIds = filteredItems.map(i => i.id);
+    if (allFilteredSelected) {
+      const visibleSet = new Set(visibleIds);
+      setSelectedIds(prev => prev.filter(id => !visibleSet.has(id)));
+    } else {
+      setSelectedIds(prev => Array.from(new Set([...prev, ...visibleIds])));
+    }
+  };
+
+  const handleHideSelectedItems = () => {
+    if (selectedIds.length === 0) {
+      toast.info('Vui lòng tích chọn ít nhất 1 vật tư để ẩn.');
+      return;
+    }
+    const countToHide = selectedIds.length;
+    setHiddenItemIds(prev => Array.from(new Set([...prev, ...selectedIds])));
+    setSelectedIds([]);
+    toast.success(`Đã ẩn ${countToHide} vật tư khỏi danh sách dự trù.`);
+  };
+
+  const handleRestoreItems = (idsToRestore: string[]) => {
+    if (idsToRestore.length === 0) return;
+    const restoreSet = new Set(idsToRestore);
+    setHiddenItemIds(prev => prev.filter(id => !restoreSet.has(id)));
+    setSelectedHiddenToRestore(prev => prev.filter(id => !restoreSet.has(id)));
+    toast.success(`Đã thêm lại ${idsToRestore.length} vật tư vào danh sách dự trù.`);
+    if (hiddenItemsList.length - idsToRestore.length <= 0) {
+      setShowHiddenModal(false);
+    }
+  };
+
+  const handleRestoreAllHidden = () => {
+    const count = hiddenItemsList.length;
+    setHiddenItemIds([]);
+    setSelectedHiddenToRestore([]);
+    setShowHiddenModal(false);
+    if (count > 0) {
+      toast.success(`Đã khôi phục toàn bộ ${count} vật tư ẩn vào danh sách dự trù.`);
+    }
+  };
+
+  const handleActualStockChange = (itemId: string, rawValue: string) => {
+    if (rawValue === '') {
+      setActualStockData(prev => {
+        const next = { ...prev };
+        delete next[itemId];
+        return next;
+      });
+      return;
+    }
+    let sanitized = rawValue.replace(/-/g, '');
+    const parsed = parseFloat(sanitized);
+    if (!isNaN(parsed) && parsed < 0) {
+      sanitized = '0';
+    }
+    setActualStockData(prev => ({ ...prev, [itemId]: sanitized }));
+  };
 
   const handleExportPlanningExcel = () => {
     const data = filteredItems.map((item, idx) => {
@@ -7145,6 +7663,12 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
                   max={safetyBufferType === 'percent' ? 200 : 90}
                   step={safetyBufferType === 'percent' ? 1 : 1}
                   value={safetyBufferValue}
+                  onWheel={(e) => e.currentTarget.blur()}
+                  onKeyDown={(e) => {
+                    if (e.key === '-' || e.key === 'e' || e.key === 'E') {
+                      e.preventDefault();
+                    }
+                  }}
                   onChange={(e) => setSafetyBufferValue(Math.max(0, parseFloat(e.target.value) || 0))}
                   className={`w-full px-2.5 py-1 text-center text-xs font-black rounded-lg border focus:ring-2 focus:ring-blue-500 outline-none ${
                     darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-white border-slate-300 text-slate-900'
@@ -7170,12 +7694,59 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
             </label>
           </div>
 
-          {/* Action buttons: Filter needed only, Export Excel, Print */}
-          <div className="flex items-center gap-2 self-start lg:self-center shrink-0">
+          {/* Action buttons: Hide selected, Restore hidden, Filter needed only, Export Excel, Print */}
+          <div className="flex flex-wrap items-center gap-2 self-start lg:self-center shrink-0">
+            <button
+              type="button"
+              onClick={handleHideSelectedItems}
+              disabled={selectedIds.length === 0}
+              className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                selectedIds.length > 0
+                  ? 'bg-amber-600 border-amber-600 text-white hover:bg-amber-700 shadow-xs'
+                  : darkMode ? 'bg-slate-700/60 border-slate-600 text-slate-300' : 'bg-white border-slate-200 text-slate-600'
+              }`}
+              title="Ẩn các vật tư đang được tích chọn khỏi danh sách dự trù"
+            >
+              <EyeOff className="w-3.5 h-3.5" />
+              <span>Ẩn đã chọn {selectedIds.length > 0 ? `(${selectedIds.length})` : ''}</span>
+            </button>
+
+            {selectedIds.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setSelectedIds([])}
+                className={`px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition-all cursor-pointer ${
+                  darkMode ? 'bg-slate-700/60 border-slate-600 text-slate-300 hover:bg-slate-700' : 'bg-slate-100 border-slate-200 text-slate-600 hover:bg-slate-200'
+                }`}
+              >
+                Bỏ chọn
+              </button>
+            )}
+
+            {hiddenItemsList.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setHiddenSearchTerm('');
+                  setSelectedHiddenToRestore([]);
+                  setShowHiddenModal(true);
+                }}
+                className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
+                  darkMode
+                    ? 'bg-indigo-600/20 border-indigo-500/50 text-indigo-300 hover:bg-indigo-600/35'
+                    : 'bg-indigo-50 border-indigo-300 text-indigo-700 hover:bg-indigo-100'
+                }`}
+                title="Xem và thêm lại các vật tư đã ẩn vào danh sách dự trù"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>Thêm vật tư ẩn ({hiddenItemsList.length})</span>
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setFilterOnlyNeeded(!filterOnlyNeeded)}
-              className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
                 filterOnlyNeeded
                   ? 'bg-rose-600 border-rose-600 text-white shadow-xs'
                   : darkMode ? 'bg-slate-700/60 border-slate-600 text-slate-300 hover:bg-slate-700' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
@@ -7188,7 +7759,7 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
             <button
               type="button"
               onClick={handleExportPlanningExcel}
-              className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
                 darkMode ? 'bg-slate-700/60 border-slate-600 text-slate-300 hover:bg-slate-700' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
               }`}
               title="Xuất file Excel kế hoạch dự trù"
@@ -7200,7 +7771,7 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
             <button
               type="button"
               onClick={handlePrintPlanning}
-              className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-1.5 ${
+              className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${
                 darkMode ? 'bg-slate-700/60 border-slate-600 text-slate-300 hover:bg-slate-700' : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
               }`}
               title="In phiếu dự trù vật tư"
@@ -7280,6 +7851,33 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
 
       {/* Mobile Planning Card List (< md) */}
       <div className="md:hidden space-y-3">
+        {filteredItems.length > 0 && (
+          <div className={`px-3.5 py-2.5 rounded-xl border flex items-center justify-between gap-2 ${
+            darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'
+          }`}>
+            <label className="flex items-center gap-2 text-xs font-semibold cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={allFilteredSelected}
+                onChange={toggleSelectAllFiltered}
+                className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+              />
+              <span className={darkMode ? 'text-slate-200' : 'text-slate-700'}>
+                Chọn tất cả ({filteredItems.length})
+              </span>
+            </label>
+            {selectedIds.length > 0 && (
+              <button
+                type="button"
+                onClick={handleHideSelectedItems}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+              >
+                <EyeOff className="w-3.5 h-3.5" />
+                <span>Ẩn ({selectedIds.length})</span>
+              </button>
+            )}
+          </div>
+        )}
         {filteredItems.length === 0 ? (
           <div className={`p-8 text-center rounded-2xl border ${darkMode ? 'bg-slate-800 border-slate-700 text-slate-400' : 'bg-white border-slate-200 text-slate-500'}`}>
             <p className="font-medium mb-2">
@@ -7287,44 +7885,67 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
                 ? `Không tìm thấy vật tư nào khớp với từ khóa "${searchTerm}".`
                 : 'Không có vật tư nào trong danh mục dự trù.'}
             </p>
-            {searchTerm && (
-              <button
-                type="button"
-                onClick={() => setSearchTerm('')}
-                className="mt-1 px-3 py-1.5 text-xs font-bold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors"
-              >
-                Xóa bộ lọc tìm kiếm
-              </button>
-            )}
+            <div className="flex flex-wrap justify-center gap-2">
+              {searchTerm && (
+                <button
+                  type="button"
+                  onClick={() => setSearchTerm('')}
+                  className="mt-1 px-3 py-1.5 text-xs font-bold rounded-xl bg-blue-600 text-white hover:bg-blue-700 transition-colors"
+                >
+                  Xóa bộ lọc tìm kiếm
+                </button>
+              )}
+              {hiddenItemsList.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowHiddenModal(true)}
+                  className="mt-1 px-3 py-1.5 text-xs font-bold rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 transition-colors"
+                >
+                  Thêm lại vật tư ẩn ({hiddenItemsList.length})
+                </button>
+              )}
+            </div>
           </div>
         ) : (
           filteredItems.map(item => {
             const result = results[item.id];
             const category = categories.find(c => c.id === item.categoryId);
+            const isSelected = selectedIds.includes(item.id);
 
             return (
               <div 
                 key={item.id}
                 className={`p-4 rounded-2xl border shadow-sm transition-all ${
-                  darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'
+                  isSelected
+                    ? (darkMode ? 'bg-blue-950/30 border-blue-500/60 ring-1 ring-blue-500/30' : 'bg-blue-50/70 border-blue-300 ring-1 ring-blue-200')
+                    : (darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200')
                 }`}
               >
-                {/* Header: Item name + Category + Replenishment status */}
+                {/* Header: Checkbox + Item name + Category + Replenishment status */}
                 <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-slate-100 dark:border-slate-700/60">
-                  <div className="min-w-0 flex-1">
-                    <h4 className={`text-sm font-bold leading-snug ${darkMode ? 'text-white' : 'text-slate-900'}`}>
-                      {item.name}
-                    </h4>
-                    <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                      {category && (
-                        <span className={`text-[11px] px-2 py-0.5 rounded-md ${darkMode ? 'bg-slate-700 text-slate-300' : 'bg-slate-100 text-slate-600'}`}>
-                          {category.name}
-                        </span>
-                      )}
-                      <span className="text-[11px] text-slate-400">Đơn vị: {item.unit}</span>
-                      {Number(item.minStock) > 0 && (
-                        <span className="text-[11px] text-amber-500 font-medium">Min: {item.minStock}</span>
-                      )}
+                  <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                    <input
+                      type="checkbox"
+                      checked={isSelected}
+                      onChange={() => toggleSelectItem(item.id)}
+                      className="mt-0.5 w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0 cursor-pointer"
+                      aria-label={`Chọn ${item.name}`}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <h4 className={`text-sm font-bold leading-snug ${darkMode ? 'text-white' : 'text-slate-900'}`}>
+                        {item.name}
+                      </h4>
+                      <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                        {category && (
+                          <span className={`text-[11px] px-2 py-0.5 rounded-md ${darkMode ? 'bg-slate-700 text-slate-300' : 'bg-slate-100 text-slate-600'}`}>
+                            {category.name}
+                          </span>
+                        )}
+                        <span className="text-[11px] text-slate-400">Đơn vị: {item.unit}</span>
+                        {Number(item.minStock) > 0 && (
+                          <span className="text-[11px] text-amber-500 font-medium">Min: {item.minStock}</span>
+                        )}
+                      </div>
                     </div>
                   </div>
                   <div>
@@ -7354,12 +7975,17 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
                     <span className="text-[11px] text-slate-400 uppercase font-semibold block mb-1">Tồn thực tế kiểm tra:</span>
                     <input 
                       type="number" 
+                      min={0}
                       step="any"
                       value={actualStockData[item.id] ?? ''}
-                      placeholder={item.currentStock.toString()}
-                      onChange={(e) => {
-                        setActualStockData(prev => ({ ...prev, [item.id]: e.target.value }));
+                      placeholder={formatQty(item.currentStock)}
+                      onWheel={(e) => e.currentTarget.blur()}
+                      onKeyDown={(e) => {
+                        if (e.key === '-' || e.key === 'e' || e.key === 'E') {
+                          e.preventDefault();
+                        }
                       }}
+                      onChange={(e) => handleActualStockChange(item.id, e.target.value)}
                       className={`w-full px-3 py-2 text-center text-sm font-bold rounded-xl border focus:ring-2 focus:ring-blue-500 ${
                         darkMode ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-500' : 'bg-slate-50 border-slate-300 text-slate-900 placeholder-slate-400'
                       }`}
@@ -7432,7 +8058,18 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
           <table className="w-full text-left border-collapse min-w-[980px]">
             <thead>
               <tr className={`border-b ${darkMode ? 'bg-slate-800/80 border-slate-700' : 'bg-slate-100 border-slate-200'}`}>
-                <th className={`px-4 py-3.5 text-xs font-bold uppercase tracking-wider ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>Vật tư</th>
+                <th className={`px-4 py-3.5 text-xs font-bold uppercase tracking-wider ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>
+                  <div className="flex items-center gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={allFilteredSelected}
+                      onChange={toggleSelectAllFiltered}
+                      className="w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+                      title="Chọn hoặc bỏ chọn tất cả vật tư đang hiển thị"
+                    />
+                    <span>Vật tư</span>
+                  </div>
+                </th>
                 <th className={`px-3 py-3.5 text-xs font-bold uppercase tracking-wider text-center ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>Tồn PM</th>
                 <th className={`px-3 py-3.5 text-xs font-bold uppercase tracking-wider text-center w-28 ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>Tồn thực tế</th>
                 <th className={`px-3 py-3.5 text-xs font-bold uppercase tracking-wider text-center ${darkMode ? 'text-slate-300' : 'text-slate-700'}`}>
@@ -7451,19 +8088,58 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
               </tr>
             </thead>
             <tbody className={`divide-y ${darkMode ? 'divide-slate-700' : 'divide-slate-200'}`}>
-              {filteredItems.map(item => {
+              {filteredItems.length === 0 ? (
+                <tr>
+                  <td colSpan={9} className={`px-6 py-12 text-center text-sm ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+                    <p className="mb-3">
+                      {searchTerm
+                        ? `Không tìm thấy vật tư nào khớp với từ khóa "${searchTerm}".`
+                        : 'Không có vật tư nào đang hiển thị trong danh sách dự trù.'}
+                    </p>
+                    {hiddenItemsList.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowHiddenModal(true)}
+                        className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-xs font-bold hover:bg-indigo-700 transition-colors cursor-pointer inline-flex items-center gap-1.5"
+                      >
+                        <Eye className="w-4 h-4" />
+                        <span>Thêm lại vật tư đã ẩn ({hiddenItemsList.length})</span>
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ) : filteredItems.map(item => {
                 const result = results[item.id];
                 const category = categories.find(c => c.id === item.categoryId);
+                const isSelected = selectedIds.includes(item.id);
 
                 return (
-                  <tr key={item.id} className={`transition-colors ${darkMode ? 'hover:bg-slate-700/50' : 'hover:bg-blue-50/40'}`}>
-                    {/* Item info */}
+                  <tr
+                    key={item.id}
+                    className={`transition-colors ${
+                      isSelected
+                        ? (darkMode ? 'bg-blue-950/35 hover:bg-blue-950/50' : 'bg-blue-50/80 hover:bg-blue-100/70')
+                        : (darkMode ? 'hover:bg-slate-700/50' : 'hover:bg-blue-50/40')
+                    }`}
+                  >
+                    {/* Item info with leading checkbox */}
                     <td className="px-4 py-3">
-                      <div className={`font-semibold text-sm ${darkMode ? 'text-white' : 'text-slate-900'}`}>{item.name}</div>
-                      <div className="flex items-center gap-1.5 text-xs text-slate-400 mt-0.5">
-                        <span>ĐVT: {item.unit}</span>
-                        {category && <span>· {category.name}</span>}
-                        {Number(item.minStock) > 0 && <span className="text-amber-500 font-medium">· Min: {item.minStock}</span>}
+                      <div className="flex items-start gap-2.5">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleSelectItem(item.id)}
+                          className="mt-1 w-4 h-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0 cursor-pointer"
+                          aria-label={`Chọn ${item.name}`}
+                        />
+                        <div className="min-w-0">
+                          <div className={`font-semibold text-sm ${darkMode ? 'text-white' : 'text-slate-900'}`}>{item.name}</div>
+                          <div className="flex items-center gap-1.5 text-xs text-slate-400 mt-0.5">
+                            <span>ĐVT: {item.unit}</span>
+                            {category && <span>· {category.name}</span>}
+                            {Number(item.minStock) > 0 && <span className="text-amber-500 font-medium">· Min: {item.minStock}</span>}
+                          </div>
+                        </div>
                       </div>
                     </td>
 
@@ -7476,12 +8152,17 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
                     <td className="px-3 py-3 text-center">
                       <input 
                         type="number" 
+                        min={0}
                         step="any"
                         value={actualStockData[item.id] ?? ''}
-                        placeholder={item.currentStock.toString()}
-                        onChange={(e) => {
-                          setActualStockData(prev => ({ ...prev, [item.id]: e.target.value }));
+                        placeholder={formatQty(item.currentStock)}
+                        onWheel={(e) => e.currentTarget.blur()}
+                        onKeyDown={(e) => {
+                          if (e.key === '-' || e.key === 'e' || e.key === 'E') {
+                            e.preventDefault();
+                          }
                         }}
+                        onChange={(e) => handleActualStockChange(item.id, e.target.value)}
                         className={`w-20 px-2 py-1 text-center border rounded-lg focus:ring-2 focus:ring-blue-500 text-xs font-bold ${
                           darkMode ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-500' : 'bg-white border-slate-300 text-slate-900'
                         }`}
@@ -7578,12 +8259,138 @@ function InventoryPlanning({ items, transactions, categories, holidays, globalSe
         </div>
       </div>
 
+      {/* Hidden Items Restore Modal */}
+      {showHiddenModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+          <div className={`rounded-2xl shadow-2xl w-full max-w-lg max-h-[85vh] flex flex-col border ${
+            darkMode ? 'bg-slate-800 border-slate-700' : 'bg-white border-slate-200'
+          }`}>
+            <div className={`px-6 py-4 border-b flex items-center justify-between ${darkMode ? 'border-slate-700' : 'border-slate-100'}`}>
+              <div>
+                <h3 className={`text-lg font-bold flex items-center gap-2 ${darkMode ? 'text-white' : 'text-slate-900'}`}>
+                  <Eye className="w-5 h-5 text-indigo-500" />
+                  Vật tư đã ẩn khỏi dự trù ({hiddenItemsList.length})
+                </h3>
+                <p className={`text-xs mt-0.5 ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+                  Chọn vật tư cần đưa trở lại danh sách làm dự trù
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowHiddenModal(false)}
+                className={`p-1.5 rounded-lg cursor-pointer ${darkMode ? 'hover:bg-slate-700 text-slate-400' : 'hover:bg-slate-100 text-slate-500'}`}
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-4 border-b border-slate-100 dark:border-slate-700">
+              <div className="relative">
+                <input
+                  type="text"
+                  placeholder="Tìm tên vật tư đã ẩn..."
+                  value={hiddenSearchTerm}
+                  onChange={(e) => setHiddenSearchTerm(e.target.value)}
+                  className={`w-full pl-9 pr-3.5 py-2 border rounded-xl text-sm outline-none focus:ring-2 focus:ring-indigo-500 ${
+                    darkMode ? 'bg-slate-700 border-slate-600 text-white placeholder-slate-400' : 'bg-slate-50 border-slate-200 text-slate-900'
+                  }`}
+                />
+                <Search className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-2 custom-scrollbar">
+              {filteredHiddenModalItems.length === 0 ? (
+                <div className={`text-center py-8 text-sm ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+                  Không tìm thấy vật tư ẩn phù hợp.
+                </div>
+              ) : (
+                filteredHiddenModalItems.map(item => {
+                  const cat = categories.find(c => c.id === item.categoryId);
+                  const checked = selectedHiddenToRestore.includes(item.id);
+                  return (
+                    <div
+                      key={item.id}
+                      className={`p-3 rounded-xl border flex items-center justify-between gap-3 transition-colors ${
+                        checked
+                          ? (darkMode ? 'bg-indigo-950/40 border-indigo-500/60' : 'bg-indigo-50 border-indigo-300')
+                          : (darkMode ? 'bg-slate-700/40 border-slate-700' : 'bg-slate-50/70 border-slate-200')
+                      }`}
+                    >
+                      <label className="flex items-start gap-2.5 min-w-0 flex-1 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setSelectedHiddenToRestore(prev =>
+                              prev.includes(item.id) ? prev.filter(id => id !== item.id) : [...prev, item.id]
+                            )
+                          }
+                          className="mt-0.5 w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <div className={`text-sm font-bold truncate ${darkMode ? 'text-white' : 'text-slate-900'}`}>
+                            {item.name}
+                          </div>
+                          <div className={`text-xs ${darkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+                            {cat ? `${cat.name} · ` : ''}ĐVT: {item.unit} · Tồn PM: {formatQty(item.currentStock)}
+                          </div>
+                        </div>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => handleRestoreItems([item.id])}
+                        className="px-2.5 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 transition-colors shrink-0 cursor-pointer"
+                      >
+                        Thêm lại
+                      </button>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className={`px-6 py-4 border-t flex flex-wrap items-center justify-between gap-2 ${darkMode ? 'border-slate-700' : 'border-slate-100'}`}>
+              <button
+                type="button"
+                onClick={handleRestoreAllHidden}
+                disabled={hiddenItemsList.length === 0}
+                className={`px-3.5 py-2 rounded-xl text-xs font-bold border transition-colors cursor-pointer disabled:opacity-50 ${
+                  darkMode ? 'bg-slate-700 hover:bg-slate-600 text-slate-200 border-slate-600' : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200'
+                }`}
+              >
+                Hiện tất cả ({hiddenItemsList.length})
+              </button>
+              <div className="flex items-center gap-2 ml-auto">
+                <button
+                  type="button"
+                  onClick={() => setShowHiddenModal(false)}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold cursor-pointer ${
+                    darkMode ? 'text-slate-300 hover:bg-slate-700' : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  Đóng
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleRestoreItems(selectedHiddenToRestore)}
+                  disabled={selectedHiddenToRestore.length === 0}
+                  className="px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer"
+                >
+                  Thêm mục đã chọn ({selectedHiddenToRestore.length})
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Mobile Sticky Quick Search Bar (docked directly above bottom nav) */}
       <MobileQuickSearchBar 
         searchTerm={searchTerm}
         onSearchChange={setSearchTerm}
         placeholder="🔍 Tìm nhanh vật tư để dự trù..."
-        totalCount={items.length}
+        totalCount={items.length - hiddenItemsList.length}
         filteredCount={filteredItems.length}
         darkMode={darkMode}
       />
@@ -7728,9 +8535,7 @@ function Reports({
 
   const filteredTransactions = useMemo(() => {
     return transactions.filter(t => {
-      const ts = t.timestamp?.toDate ? t.timestamp.toDate().getTime() : 
-                 (t.timestamp?.seconds ? t.timestamp.seconds * 1000 :
-                 (t.timestamp ? new Date(t.timestamp).getTime() : 0));
+      const ts = getTransactionEffectiveMs(t);
       return ts >= startDateTime && ts <= endDateTime;
     });
   }, [transactions, startDateTime, endDateTime]);
@@ -7744,13 +8549,21 @@ function Reports({
     };
 
     filteredTransactions.forEach(t => {
-      summary[t.type as 'IN' | 'OUT' | 'TRANSFER'] += t.quantity;
-      
+      const qty = Number(t.quantity || 0);
       const deptId = t.toDeptId || 'unknown';
       if (!summary.byDept[deptId]) {
         summary.byDept[deptId] = { IN: 0, OUT: 0, TRANSFER: 0 };
       }
-      summary.byDept[deptId][t.type as 'IN' | 'OUT' | 'TRANSFER'] += t.quantity;
+
+      if (t.type === 'IN' || t.type === 'OUT' || t.type === 'TRANSFER') {
+        summary[t.type] += qty;
+        summary.byDept[deptId][t.type] += qty;
+      }
+      // Past-month IN without adjusting closing stock also adds to consumption (OUT)
+      if (t.type === 'IN' && t.adjustClosingStock === false) {
+        summary.OUT += qty;
+        summary.byDept[deptId].OUT += qty;
+      }
     });
 
     return summary;
@@ -7772,36 +8585,8 @@ function Reports({
                           (item.createdAt?.seconds ? item.createdAt.seconds * 1000 :
                           (item.createdAt ? new Date(item.createdAt).getTime() : 0));
       
-      const getTs = (t: any) => {
-        if (!t.timestamp) return 0;
-        
-        // Handle Firestore Timestamp
-        if (typeof t.timestamp.toDate === 'function') {
-          return t.timestamp.toDate().getTime();
-        }
-        
-        // Handle Firestore Timestamp-like object {seconds, nanoseconds}
-        if (t.timestamp.seconds !== undefined) {
-          return t.timestamp.seconds * 1000;
-        }
-        
-        // Handle Date object or string
-        const ts = new Date(t.timestamp).getTime();
-        if (!isNaN(ts)) return ts;
-
-        // Handle DD/MM/YYYY format
-        const dateStr = String(t.timestamp);
-        const ddmmyyyy = dateStr.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(.*)$/);
-        if (ddmmyyyy) {
-          const [_, d, m, y, rest] = ddmmyyyy;
-          return new Date(`${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}${rest || ''}`).getTime();
-        }
-        
-        return 0;
-      };
-
       const earliestTransTs = itemTrans.length > 0 
-        ? Math.min(...itemTrans.map(t => getTs(t)))
+        ? Math.min(...itemTrans.map(t => getTransactionEffectiveMs(t)))
         : Infinity;
       
       const effectiveCreatedAtTs = createdAtTs > 0 
@@ -7823,32 +8608,47 @@ function Reports({
 
       // Transactions within the selected range
       const transInRange = itemTrans.filter(t => {
-        const ts = getTs(t);
+        const ts = getTransactionEffectiveMs(t);
         return ts >= startDateTime && ts <= endDateTime;
       });
 
       const inQty = transInRange.filter(t => t.type === 'IN').reduce((sum, t) => sum + Number(t.quantity || 0), 0);
-      const outQty = transInRange.filter(t => t.type === 'OUT' || t.type === 'TRANSFER').reduce((sum, t) => sum + Number(t.quantity || 0), 0);
+      const unadjustedInRange = transInRange
+        .filter(t => t.type === 'IN' && t.adjustClosingStock === false)
+        .reduce((sum, t) => sum + Number(t.quantity || 0), 0);
+      const unadjustedOutInRange = transInRange
+        .filter(t => (t.type === 'OUT' || t.type === 'TRANSFER') && t.adjustClosingStock === false)
+        .reduce((sum, t) => sum + Number(t.quantity || 0), 0);
+      const outQty = transInRange
+        .filter(t => t.type === 'OUT' || t.type === 'TRANSFER')
+        .reduce((sum, t) => sum + Number(t.quantity || 0), 0) + unadjustedInRange;
 
       // Previous period out quantity
       const prevTransInRange = itemTrans.filter(t => {
-        const ts = getTs(t);
+        const ts = getTransactionEffectiveMs(t);
         return ts >= prevStartDateTime && ts <= prevEndDateTime;
       });
-      const prevOutQty = prevTransInRange.filter(t => t.type === 'OUT' || t.type === 'TRANSFER').reduce((sum, t) => sum + Number(t.quantity || 0), 0);
+      const prevOutQty = prevTransInRange
+        .filter(t => t.type === 'OUT' || t.type === 'TRANSFER' || (t.type === 'IN' && t.adjustClosingStock === false))
+        .reduce((sum, t) => sum + Number(t.quantity || 0), 0);
 
-      // Transactions from startDateTime until NOW (to calculate opening balance)
-      const transFromStart = itemTrans.filter(t => getTs(t) >= startDateTime);
-      const inFromStart = transFromStart.filter(t => t.type === 'IN').reduce((sum, t) => sum + Number(t.quantity || 0), 0);
-      const outFromStart = transFromStart.filter(t => t.type === 'OUT' || t.type === 'TRANSFER').reduce((sum, t) => sum + Number(t.quantity || 0), 0);
+      // Transactions from startDateTime until NOW that actually affected live stock (to calculate opening balance)
+      const transFromStart = itemTrans.filter(t => getTransactionEffectiveMs(t) >= startDateTime);
+      const stockAffectingFromStart = transFromStart.filter(t => t.adjustClosingStock !== false);
+      const inFromStart = stockAffectingFromStart.filter(t => t.type === 'IN').reduce((sum, t) => sum + Number(t.quantity || 0), 0);
+      const outFromStart = stockAffectingFromStart.filter(t => t.type === 'OUT' || t.type === 'TRANSFER').reduce((sum, t) => sum + Number(t.quantity || 0), 0);
       
-      // Opening Balance = Current Stock - (All IN since Start) + (All OUT since Start)
+      // Opening Balance = Current Stock - (Stock-affecting IN since Start) + (Stock-affecting OUT since Start)
       let openingBalance = Number(item.currentStock || 0) - inFromStart + outFromStart;
       
-      // If item didn't exist before startDateTime, its opening balance was 0
-      if (effectiveCreatedAtTs > startDateTime) {
+      // Preserve opening balance when backdated entries exist; otherwise reset to 0 if created after start
+      const hasBackdatedFromStart = transFromStart.some(t => Boolean(t.transactionDate));
+      if (effectiveCreatedAtTs > startDateTime && !hasBackdatedFromStart) {
         openingBalance = 0;
       }
+
+      // Keep closingBalance unchanged for unadjusted past-month OUT/TRANSFER entries
+      openingBalance += unadjustedOutInRange;
 
       const closingBalance = openingBalance + inQty - outQty;
       const avgDailyUsage = outQty / (workingDaysInRange || 1);
@@ -7871,23 +8671,8 @@ function Reports({
   const totalValue = useMemo(() => detailedReport.reduce((sum, item) => sum + (Number(item.closingBalance) * Number(item.price || 0)), 0), [detailedReport]);
   
   const { totalTransactionsInRange, uniqueItemsWithTransactionsCount } = useMemo(() => {
-    const getTs = (t: any) => {
-      if (!t.timestamp) return 0;
-      if (typeof t.timestamp.toDate === 'function') return t.timestamp.toDate().getTime();
-      if (t.timestamp.seconds !== undefined) return t.timestamp.seconds * 1000;
-      const ts = new Date(t.timestamp).getTime();
-      if (!isNaN(ts)) return ts;
-      const dateStr = String(t.timestamp);
-      const ddmmyyyy = dateStr.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(.*)$/);
-      if (ddmmyyyy) {
-        const [_, d, m, y, rest] = ddmmyyyy;
-        return new Date(`${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}${rest || ''}`).getTime();
-      }
-      return 0;
-    };
-
     const inRange = transactions.filter(t => {
-      const ts = getTs(t);
+      const ts = getTransactionEffectiveMs(t);
       return ts >= startDateTime && ts <= endDateTime;
     });
 

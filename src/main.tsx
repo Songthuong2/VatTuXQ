@@ -27,6 +27,19 @@ if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && hadExist
   });
 }
 
+if (typeof document !== 'undefined') {
+  document.addEventListener(
+    'wheel',
+    () => {
+      const active = document.activeElement;
+      if (active instanceof HTMLInputElement && active.type === 'number') {
+        active.blur();
+      }
+    },
+    { capture: true, passive: true }
+  );
+}
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <App />

@@ -145,3 +145,15 @@ body.theme-medical,
   background-color: rgba(59, 130, 246, 0.15) !important;
 }
 
+/* Ẩn nút tăng/giảm mặc định trên ô nhập số để tránh nhảy số ngoài ý muốn */
+input[type='number'] {
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+
+input[type='number']::-webkit-outer-spin-button,
+input[type='number']::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
