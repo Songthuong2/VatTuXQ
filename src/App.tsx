@@ -284,9 +284,13 @@ const removeVietnameseTones = (str: string): string => {
 const matchesSearchQuery = (text: string | undefined | null, query: string): boolean => {
   if (!query || !query.trim()) return true;
   if (!text) return false;
-  const q = query.trim().toLowerCase();
-  const t = text.toLowerCase();
+  const q = query.trim().normalize('NFC').toLowerCase();
+  const t = text.normalize('NFC').toLowerCase();
   if (t.includes(q)) return true;
+  // Khi người dùng gõ có dấu tiếng Việt (vd: "cồn"), không bỏ dấu khi so khớp
+  // để tránh biến "cồn" thành "con" và lọc nhầm sang "công", "còn", "côn", "control"...
+  const hasVietnameseDiacritics = /[\u0300-\u036f]/.test(q.normalize('NFD')) || q.includes('đ');
+  if (hasVietnameseDiacritics) return false;
   return removeVietnameseTones(t).includes(removeVietnameseTones(q));
 };
 
@@ -4845,6 +4849,7 @@ function Transactions({ transactions, items, departments, categories, globalSear
   const [endDate, setEndDate] = useState<string>(() => getMonthRange(getInitialMonthStr()).end);
   const [filterDeptId, setFilterDeptId] = useState('');
   const [filterType, setFilterType] = useState<'ALL' | 'IN' | 'OUT' | 'TRANSFER'>('ALL');
+  const [searchTerm, setSearchTerm] = useState('');
 
   const applyMonthFilter = (monthValue: string) => {
     setSelectedMonth(monthValue);
@@ -4868,7 +4873,7 @@ function Transactions({ transactions, items, departments, categories, globalSear
     applyMonthFilter(nextMonth);
   };
 
-  const baseFilteredTransactions = useMemo(() => {
+  const dateAndDeptFilteredTransactions = useMemo(() => {
     let filtered = transactions;
 
     if (filterDeptId) {
@@ -4876,13 +4881,12 @@ function Transactions({ transactions, items, departments, categories, globalSear
     }
     
     if (globalSearch) {
-      const q = globalSearch.toLowerCase();
       filtered = filtered.filter(t => {
         const item = items.find(i => i.id === t.itemId);
         return (
-          item?.name.toLowerCase().includes(q) ||
-          item?.code?.toLowerCase().includes(q) ||
-          item?.barcode?.toLowerCase().includes(q)
+          matchesSearchQuery(item?.name, globalSearch) ||
+          matchesSearchQuery(item?.code, globalSearch) ||
+          matchesSearchQuery(item?.barcode, globalSearch)
         );
       });
     }
@@ -4902,6 +4906,20 @@ function Transactions({ transactions, items, departments, categories, globalSear
       return diff !== 0 ? diff : getRawTransactionTimestampMs(b) - getRawTransactionTimestampMs(a);
     });
   }, [transactions, items, globalSearch, startDate, endDate, filterDeptId]);
+
+  const baseFilteredTransactions = useMemo(() => {
+    if (!searchTerm.trim()) return dateAndDeptFilteredTransactions;
+    return dateAndDeptFilteredTransactions.filter(t => {
+      const item = items.find(i => i.id === t.itemId);
+      return (
+        matchesSearchQuery(item?.name, searchTerm) ||
+        matchesSearchQuery(item?.code, searchTerm) ||
+        matchesSearchQuery(item?.barcode, searchTerm) ||
+        matchesSearchQuery(t.batchNumber, searchTerm) ||
+        matchesSearchQuery(t.note, searchTerm)
+      );
+    });
+  }, [dateAndDeptFilteredTransactions, items, searchTerm]);
 
   const typeCounts = useMemo(() => {
     let inCount = 0;
@@ -5238,7 +5256,7 @@ function Transactions({ transactions, items, departments, categories, globalSear
   }, [filteredTransactions]);
 
   return (
-    <div className="space-y-4 sm:space-y-6 w-full max-w-full min-w-0">
+    <div className="space-y-4 sm:space-y-6 w-full max-w-full min-w-0 pb-16 md:pb-0">
       {/* Header Row: Title & Action Buttons */}
       <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3 sm:gap-4">
         <h2 className={`text-lg sm:text-xl font-bold flex items-center gap-2.5 min-w-0 ${darkMode ? 'text-white' : 'text-slate-900'}`}>
@@ -5306,12 +5324,41 @@ function Transactions({ transactions, items, departments, categories, globalSear
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
-              <input
-                type="month"
-                value={selectedMonth}
-                onChange={(e) => applyMonthFilter(e.target.value)}
-                className={`flex-1 min-w-0 lg:flex-none h-10 lg:h-8 px-2.5 sm:px-3 border rounded-xl lg:rounded-lg text-[13px] lg:text-xs font-semibold lg:font-medium focus:ring-2 focus:ring-blue-500 outline-none ${darkMode ? 'bg-slate-700 border-slate-600 text-white' : 'bg-slate-50 border-slate-200 text-slate-900'}`}
-              />
+              <div className="relative flex-1 min-w-0 lg:flex-none lg:min-w-[175px]">
+                <input
+                  type="month"
+                  value={selectedMonth}
+                  onChange={(e) => applyMonthFilter(e.target.value)}
+                  onClick={(e) => {
+                    if (!selectedMonth) {
+                      try {
+                        (e.currentTarget as HTMLInputElement & { showPicker?: () => void }).showPicker?.();
+                      } catch {
+                        // Ignore browsers that block or do not support showPicker
+                      }
+                    }
+                  }}
+                  aria-label="Chọn tháng"
+                  className={`w-full h-10 lg:h-8 px-2.5 sm:px-3 border rounded-xl lg:rounded-lg text-[13px] lg:text-xs font-semibold lg:font-medium focus:ring-2 focus:ring-blue-500 outline-none ${
+                    darkMode ? 'bg-slate-700 border-slate-600' : 'bg-slate-50 border-slate-200'
+                  } ${
+                    !selectedMonth
+                      ? 'text-transparent [&::-webkit-datetime-edit]:opacity-0 [&::-webkit-calendar-picker-indicator]:opacity-0 cursor-pointer'
+                      : darkMode ? 'text-white' : 'text-slate-900'
+                  }`}
+                />
+                {!selectedMonth && (
+                  <span
+                    aria-hidden="true"
+                    className={`pointer-events-none absolute inset-0 flex items-center justify-between px-2.5 sm:px-3 text-[13px] lg:text-xs font-medium ${
+                      darkMode ? 'text-slate-400' : 'text-slate-500'
+                    }`}
+                  >
+                    <span className="truncate">Tháng / Năm</span>
+                    <Calendar className={`w-4 h-4 lg:w-3.5 lg:h-3.5 shrink-0 ${darkMode ? 'text-slate-300' : 'text-slate-600'}`} />
+                  </span>
+                )}
+              </div>
               <button
                 type="button"
                 onClick={() => shiftSelectedMonth(1)}
@@ -5410,7 +5457,7 @@ function Transactions({ transactions, items, departments, categories, globalSear
                   ))}
                 </select>
               </div>
-              {(startDate || endDate || selectedMonth || filterDeptId || filterType !== 'ALL') && (
+              {(startDate || endDate || selectedMonth || filterDeptId || filterType !== 'ALL' || searchTerm) && (
                 <button 
                   type="button"
                   onClick={() => {
@@ -5419,10 +5466,9 @@ function Transactions({ transactions, items, departments, categories, globalSear
                     setSelectedMonth('');
                     setFilterDeptId('');
                     setFilterType('ALL');
+                    setSearchTerm('');
                   }}
-                  className={`shrink-0 h-10 sm:h-8 px-3.5 sm:px-2.5 text-xs font-semibold rounded-xl sm:rounded-lg border transition-colors cursor-pointer whitespace-nowrap active:scale-95 ${
-                    darkMode ? 'border-slate-600 text-slate-300 hover:bg-slate-700' : 'border-slate-200 text-slate-600 hover:bg-slate-100'
-                  }`}
+                  className="shrink-0 h-10 sm:h-8 px-3.5 sm:px-3 text-xs font-bold rounded-xl sm:rounded-lg border bg-blue-600 hover:bg-blue-700 text-white border-blue-600 shadow-sm transition-colors cursor-pointer whitespace-nowrap active:scale-95"
                 >
                   Xóa lọc
                 </button>
@@ -6077,6 +6123,16 @@ function Transactions({ transactions, items, departments, categories, globalSear
           </div>
         </div>
       )}
+
+      {/* Mobile Sticky Quick Search Bar (docked directly above bottom nav) */}
+      <MobileQuickSearchBar 
+        searchTerm={searchTerm}
+        onSearchChange={setSearchTerm}
+        placeholder="🔍 Tìm nhanh tên vật tư trong giao dịch..."
+        totalCount={dateAndDeptFilteredTransactions.length}
+        filteredCount={filteredTransactions.length}
+        darkMode={darkMode}
+      />
     </div>
   );
 }
